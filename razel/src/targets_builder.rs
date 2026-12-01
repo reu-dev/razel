@@ -622,9 +622,11 @@ mod tests {
                     RazelJson::Task(_) => panic!(),
                 })
                 .collect_vec();
+            // paths are written with native separators, like inputs/outputs
+            let wasm = Path::new("dir").join("module.wasm");
             assert_eq!(
                 executables,
-                ["diff", "diff", "dir/module.wasm", "./tool"],
+                ["diff", "diff", wasm.to_str().unwrap(), "./tool"],
                 "{out_dir:?}"
             );
 
