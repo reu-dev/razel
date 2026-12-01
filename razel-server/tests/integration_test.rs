@@ -80,15 +80,7 @@ async fn run_client_twice(
 }
 
 async fn spawn_server(config: &str, name: &str) -> (Child, TempDir) {
-    let target_dir = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
-    let server_path = target_dir.join(format!("razel-server{exe_suffix}"));
+    let server_path = env!("CARGO_BIN_EXE_razel-server");
     let tmp_dir = new_tmp_dir!();
     let child = Command::new(server_path)
         .arg("-c")
