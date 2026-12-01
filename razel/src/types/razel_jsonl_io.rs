@@ -43,7 +43,7 @@ impl RazelJson {
                 TargetKind::Command(c) | TargetKind::Wasi(c) => {
                     RazelJson::Command(RazelJsonCommand {
                         name: target.name.clone(),
-                        executable: c.executable.clone(),
+                        executable: executable_wo_out_dir(&c.executable, target, files, out_dir),
                         args: args_wo_out_dir(&c.args, target, files, out_dir),
                         env: c.env.clone(),
                         inputs: target
@@ -97,6 +97,33 @@ fn maybe_strip_prefix(path: &Path, prefix: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .to_string()
+}
+
+/// Reverts the out_dir prefix of an executable created by another target.
+///
+/// Prefixes `./` if needed, to not resolve it as system executable when reading.
+fn executable_wo_out_dir(
+    executable: &str,
+    target: &Target,
+    files: &[File],
+    out_dir: &Path,
+) -> String {
+    // with an empty out_dir, strip_prefix() would always succeed, e.g. `diff` would become `./diff`
+    if out_dir.as_os_str().is_empty() {
+        return executable.into();
+    }
+    let Some(path) = target
+        .executables
+        .first()
+        .and_then(|x| files[*x].path.strip_prefix(out_dir).ok())
+    else {
+        return executable.into();
+    };
+    if path.components().count() == 1 {
+        format!("./{}", path.to_str().unwrap())
+    } else {
+        path.to_str().unwrap().into()
+    }
 }
 
 /// Reverts the out_dir prefix of file paths in args.

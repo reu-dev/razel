@@ -363,13 +363,17 @@ impl TargetsBuilder {
         Ok(id)
     }
 
-    /// Prefixes `./` if needed.
+    /// Prefixes `./` if needed, to not resolve a file as system executable.
+    ///
+    /// This includes outputs of other targets, e.g. `tool` with an empty out_dir.
     fn executable_argv0(&self, executable_id: FileId) -> String {
         let file = &self.files[executable_id];
         let path = file.path.to_str().unwrap();
-        if file.executable == Some(ExecutableType::ExecutableInWorkspace)
-            && file.path.components().count() == 1
-        {
+        let is_resolved_by_name = matches!(
+            file.executable,
+            Some(ExecutableType::SystemExecutable | ExecutableType::RazelExecutable)
+        );
+        if !is_resolved_by_name && file.path.components().count() == 1 {
             format!("./{path}")
         } else {
             path.into()
@@ -591,6 +595,48 @@ mod tests {
             paths,
             ["file", "file2", "stdout"].map(|x| b.out_dir.join(x))
         );
+    }
+
+    /// Executables created by other targets must keep their dependency through razel.jsonl
+    #[test]
+    fn write_jsonl_file_executable_created_by_other_target() {
+        let dir = crate::new_tmp_dir!();
+        let razel_jsonl = dir.join("razel.jsonl");
+        for out_dir in [PathBuf::from(config::OUT_DIR), PathBuf::new()] {
+            let mut b = TargetsBuilder::new();
+            b.out_dir = out_dir.clone();
+            for (name, output) in [("create_wasm", "dir/module.wasm"), ("create_exe", "tool")] {
+                let mut c = command(name, "diff");
+                c.outputs = vec![output.into()];
+                b.push_json_command(c).unwrap();
+            }
+            b.push_json_command(command("use_wasm", "dir/module.wasm"))
+                .unwrap();
+            b.push_json_command(command("use_exe", "./tool")).unwrap();
+            b.write_jsonl_file(&razel_jsonl).unwrap();
+            let executables = fs::read_to_string(&razel_jsonl)
+                .unwrap()
+                .lines()
+                .map(|x| match serde_json::from_str(x).unwrap() {
+                    RazelJson::Command(c) => c.executable,
+                    RazelJson::Task(_) => panic!(),
+                })
+                .collect_vec();
+            assert_eq!(
+                executables,
+                ["diff", "diff", "dir/module.wasm", "./tool"],
+                "{out_dir:?}"
+            );
+
+            let mut b = TargetsBuilder::new();
+            b.out_dir = out_dir.clone();
+            RazelJson::read(razel_jsonl.to_str().unwrap(), &mut b).unwrap();
+            for (creator, user) in [("create_wasm", "use_wasm"), ("create_exe", "use_exe")] {
+                let output = b.targets[b.target_by_name[creator]].outputs[0];
+                let executables = &b.targets[b.target_by_name[user]].executables;
+                assert_eq!(executables, &[output], "{out_dir:?} {user}");
+            }
+        }
     }
 
     #[test]
