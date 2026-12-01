@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
-use wasmtime::{Config, Engine, Linker, Module, Store};
+use wasmtime::{Config, Engine, Linker, Module, Store, WasmBacktrace};
 use wasmtime_wasi::p1::{WasiP1Ctx, add_to_linker_async};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
@@ -105,7 +105,7 @@ impl WasiExecutor {
             .await
             .unwrap_or_else(|error| ExecutionResult {
                 status: ExecutionStatus::FailedToStart,
-                error: Some(error.to_string()),
+                error: Some(format!("{error:#}")),
                 ..Default::default()
             })
     }
@@ -137,6 +137,7 @@ impl WasiExecutor {
 
         let mut execution_result: ExecutionResult = Default::default();
         let execution_start = Instant::now();
+        let mut backtrace = None;
         match func.call_async(&mut store, ()).await {
             Ok(()) => {
                 execution_result.status = ExecutionStatus::Success;
@@ -153,7 +154,9 @@ impl WasiExecutor {
                     execution_result.exit_code = Some(exit_code.0);
                 } else {
                     execution_result.status = ExecutionStatus::Crashed;
-                    execution_result.error = Some(error.to_string());
+                    // root cause is the trap reason, the backtrace is attached as context
+                    execution_result.error = Some(error.root_cause().to_string());
+                    backtrace = error.downcast_ref::<WasmBacktrace>().map(|x| x.to_string());
                 }
             }
         }
@@ -162,6 +165,14 @@ impl WasiExecutor {
         drop(store);
         execution_result.stdout = stdout.try_into_inner().unwrap().into();
         execution_result.stderr = stderr.try_into_inner().unwrap().into();
+        if let Some(backtrace) = backtrace {
+            let stderr = &mut execution_result.stderr;
+            if stderr.last().is_some_and(|x| *x != b'\n') {
+                stderr.push(b'\n');
+            }
+            stderr.extend_from_slice(backtrace.as_bytes());
+            stderr.push(b'\n');
+        }
         Ok(execution_result)
     }
 
