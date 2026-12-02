@@ -9,7 +9,6 @@ rust-version = "1.97"
 authors = ["Stefan Reuschl <stefan@reu-dev.de>"]
 description = "a command executor with caching for data processing pipelines"
 categories = ["caching", "concurrency", "command-line-utilities", "development-tools::testing", "filesystem"]
-homepage = "https://github.com/reu-dev/razel"
 repository = "https://github.com/reu-dev/razel"
 license = "MIT"
 

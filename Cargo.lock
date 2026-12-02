@@ -3163,7 +3163,6 @@ dependencies = [
  "assert2",
  "async-trait",
  "bstr",
- "chrono",
  "clap",
  "crossterm",
  "csv",
