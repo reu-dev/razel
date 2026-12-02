@@ -60,6 +60,7 @@ pub mod executors {
     mod task;
     mod task_http_remote_exec;
     mod wasi;
+    mod wasi_ctx;
 }
 
 #[cfg(feature = "full")]

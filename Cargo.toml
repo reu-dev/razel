@@ -32,6 +32,7 @@ uuid = { version = "1", features = ["serde", "v7", "js"] }
 url = { version = "2", features = ["serde"] }
 wasmtime = { version = "50", default-features = false, features = ["anyhow", "async", "cranelift", "pooling-allocator", "runtime"] }
 wasmtime-wasi = { version = "50" }
+wiggle = { version = "50", default-features = false }
 
 # optimize some dependencies also for dev profile
 [profile.dev.package.sha2]

@@ -555,10 +555,12 @@ impl Razel {
     }
 
     fn new_wasi_sandbox(&self, target: &Target) -> BoxedSandbox {
+        // other inputs are read from the workspace, see WasiExecutor
         let inputs = target
             .inputs
             .iter()
             .map(|x| &self.dep_graph.files[*x])
+            .filter(|x| x.path.starts_with(config::OUT_DIR))
             .map(|x| (x.path.clone(), None))
             .collect();
         Box::new(WasiSandbox::new(
@@ -653,27 +655,11 @@ impl Razel {
     }
 
     fn new_wasi_executor(&self, target: &Target, command: &CommandTarget) -> Executor {
-        let mut read_dirs = vec![];
-        for dir in target.inputs.iter().map(|id| {
-            self.dep_graph.files[*id]
-                .path
-                .parent()
-                .unwrap()
-                .to_path_buf()
-        }) {
-            if !read_dirs.contains(&dir) {
-                read_dirs.push(dir);
-            }
-        }
-        let write_dir = (target.outputs.len()
-            - command.stdout_file.is_some() as usize
-            - command.stderr_file.is_some() as usize)
-            != 0;
         Executor::Wasi(WasiExecutor::new(
             self.wasi_state.clone(),
-            command.clone(),
-            read_dirs,
-            write_dir,
+            target,
+            &self.dep_graph.files,
+            command,
         ))
     }
 

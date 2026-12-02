@@ -28,6 +28,25 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     ret
 }
 
+/// Resolves `.` and `..` of a relative path without disk read.
+/// Unlike [`normalize_path()`], returns `None` if the path is absolute or `..` leaves it.
+pub fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
+    let mut ret = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(c) => ret.push(c),
+            Component::ParentDir => {
+                if !ret.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(ret)
+}
+
 /// Replaces `path` with `new_path` in all args, where it is the full arg or delimited by `=`, `,`, `;`, `:` or `"`.
 pub fn replace_path_in_args(args: &mut [String], path: &str, new_path: &str) {
     for arg in args.iter_mut() {
@@ -98,6 +117,17 @@ mod tests {
             test_normalize_path("/home/user", "/home/user");
             test_normalize_path("/home/user/../file", "/home/file");
         }
+    }
+
+    #[test]
+    fn normalize_relative_path() {
+        let n = |path: &str| super::normalize_relative_path(Path::new(path));
+        assert_eq!(n("a/b"), Some("a/b".into()));
+        assert_eq!(n("."), Some("".into()));
+        assert_eq!(n("razel-out/./x/../y"), Some("razel-out/y".into()));
+        assert_eq!(n("razel-out/../a"), Some("a".into()));
+        assert_eq!(n("razel-out/../../a"), None);
+        assert_eq!(n("/a"), None);
     }
 
     fn test_replace_path_in_arg(arg: &str, exp: &str) {
