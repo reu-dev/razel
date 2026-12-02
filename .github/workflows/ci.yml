@@ -75,10 +75,11 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: rustup run stable rustc --version
 
-      - run: cargo check --locked
-      - run: cargo check --locked -p razel --no-default-features
-      - run: cargo check --locked -p razel-server --lib --target=wasm32-unknown-unknown --no-default-features -F hydrate
-      - run: cargo check --locked -p razel-server --no-default-features -F ssr
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked -p razel --all-targets -- -D warnings
+      - run: cargo clippy --locked -p razel --no-default-features --all-targets -- -D warnings
+      - run: cargo clippy --locked -p razel-server --lib --target=wasm32-unknown-unknown --no-default-features -F hydrate -- -D warnings
+      - run: cargo clippy --locked -p razel-server --all-targets -- -D warnings
 
       - run: cargo run --locked -- exec --info -f examples/razel.jsonl
 

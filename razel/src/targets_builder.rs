@@ -598,6 +598,7 @@ mod tests {
     }
 
     /// Executables created by other targets must keep their dependency through razel.jsonl
+    #[cfg(feature = "full")]
     #[test]
     fn write_jsonl_file_executable_created_by_other_target() {
         let dir = crate::new_tmp_dir!();
