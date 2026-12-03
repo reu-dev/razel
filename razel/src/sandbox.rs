@@ -2,6 +2,7 @@ use crate::config::LinkType;
 use anyhow::bail;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use itertools::Itertools;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,10 +69,14 @@ impl TmpDirSandbox {
 }
 
 fn create_output_dirs(tmp_dir: &Path, outputs: &[PathBuf]) -> Result<()> {
-    for output in outputs {
-        let output_abs = tmp_dir.join(output);
-        let dir = output_abs.parent().unwrap();
-        fs::create_dir_all(dir)
+    for dir in outputs
+        .iter()
+        .filter_map(|x| x.parent())
+        .filter(|x| !x.as_os_str().is_empty())
+        .unique()
+    {
+        let dir = tmp_dir.join(dir);
+        fs::create_dir_all(&dir)
             .with_context(|| format!("Failed to create sandbox output dir: {dir:?}"))?;
     }
     Ok(())
@@ -190,6 +195,11 @@ fn hardlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
         .any(|x| x.kind() == std::io::ErrorKind::CrossesDevices);
     if !crosses_devices {
         return Err(error);
+    }
+    if let Some(parent) = dst.parent() {
+        // force_hardlink_std() creates it only if link() fails with NotFound: on Linux that comes
+        // before CrossesDevices, but other platforms might check the device first
+        fs::create_dir_all(parent).with_context(|| format!("create_dir_all() {parent:?}"))?;
     }
     fs::copy(src, dst)
         .with_context(|| format!("copy input file into sandbox: {src:?} -> {dst:?}"))?;

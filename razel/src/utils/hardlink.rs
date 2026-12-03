@@ -1,4 +1,4 @@
-use crate::force_link_std;
+use crate::{force_link_std, force_link_to_canonical_std};
 use anyhow::{Context, Result};
 use std::path::Path;
 use tokio::task::spawn_blocking;
@@ -11,6 +11,12 @@ pub async fn force_hardlink(src: &Path, dst: &Path) -> Result<()> {
 
 pub fn force_hardlink_std(src: &Path, dst: &Path) -> Result<()> {
     force_link_std(src, dst, |src, dst| std::fs::hard_link(src, dst))
+        .with_context(|| format!("force_hardlink() {src:?} -> {dst:?}"))
+}
+
+/// Like [force_hardlink_std()], but `src` must already be canonical, e.g. a file in the local CAS
+pub fn force_hardlink_to_canonical_std(src: &Path, dst: &Path) -> Result<()> {
+    force_link_to_canonical_std(src, dst, |src, dst| std::fs::hard_link(src, dst))
         .with_context(|| format!("force_hardlink() {src:?} -> {dst:?}"))
 }
 

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::fs::Metadata;
+use std::io::ErrorKind;
 use std::path::Path;
 use tokio::fs::File;
 use tokio::task::spawn_blocking;
@@ -42,15 +43,20 @@ pub async fn force_remove_file(path: impl AsRef<Path>) -> Result<()> {
     spawn_blocking(move || force_remove_file_std(path)).await?
 }
 
+/// Removes a file, also if it is readonly (Windows). Succeeds if the file does not exist.
 pub fn force_remove_file_std(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    if std::fs::remove_file(path).is_err() {
-        if let Ok(metadata) = std::fs::metadata(path) {
-            drop_readonly_flag_std(path, metadata)
-                .with_context(|| format!("drop_readonly_flag() {path:?}"))?;
-            std::fs::remove_file(path).with_context(|| format!("remove_file() {path:?}"))?;
-        } else {
-            // file does not exist
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            if let Ok(metadata) = std::fs::metadata(path) {
+                drop_readonly_flag_std(path, metadata)
+                    .with_context(|| format!("drop_readonly_flag() {path:?}"))?;
+                std::fs::remove_file(path).with_context(|| format!("remove_file() {path:?}"))?;
+            } else {
+                // file does not exist
+            }
         }
     }
     Ok(())
@@ -94,4 +100,22 @@ pub fn set_file_permissions(file: &std::fs::File, _executable: bool, readonly: b
     permissions.set_readonly(readonly);
     file.set_permissions(permissions)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::new_tmp_dir;
+
+    #[test]
+    fn force_remove_readonly_and_missing_file() {
+        let dir = new_tmp_dir!();
+        let file = dir.join_and_write_file("readonly-file", "content");
+        set_file_readonly_std(&file).unwrap();
+        force_remove_file_std(&file).unwrap();
+        assert!(!file.exists());
+        // missing file and missing parent dir
+        force_remove_file_std(&file).unwrap();
+        force_remove_file_std(dir.join("missing-dir").join("file")).unwrap();
+    }
 }
