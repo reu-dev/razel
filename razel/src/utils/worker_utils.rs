@@ -1,7 +1,7 @@
 use crate::cache::{Cache, MessageDigest};
 use crate::executors::{ExecutionResult, ExecutionStatus, Executor};
 use crate::types::{Digest, ExecutableType, File};
-use crate::{BoxedSandbox, SandboxDir, bazel_remote_exec, force_remove_file, is_file_executable};
+use crate::{BoxedSandbox, SandboxDir, bazel_remote_exec, force_remove_file};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::time::Duration;
@@ -183,20 +183,9 @@ async fn set_output_file_digest(file: &mut File, sandbox_dir: &SandboxDir) -> Re
     if src.is_symlink() {
         bail!("Output file must not be a symlink: {:?}", src);
     }
-    let fs_file = tokio::fs::File::open(&src)
-        .await
-        .with_context(|| format!("Failed to open: {src:?}"))?;
-    set_file_executable(
-        file,
-        is_file_executable(&fs_file)
-            .await
-            .with_context(|| format!("is_file_executable(): {src:?}"))?,
-    );
-    file.digest = Some(
-        Digest::for_file(fs_file)
-            .await
-            .with_context(|| format!("Digest::for_file(): {src:?}"))?,
-    );
+    let (digest, executable) = Digest::for_path(&src).await?;
+    set_file_executable(file, executable);
+    file.digest = Some(digest);
     Ok(())
 }
 
