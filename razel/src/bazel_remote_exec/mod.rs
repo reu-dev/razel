@@ -2,7 +2,6 @@
 
 use crate::cache::DigestData;
 use crate::types::{Digest, ExecutableType, Target, TargetKind};
-use anyhow::Result;
 pub use build::bazel::remote::execution::v2::{
     Action, ActionResult, BatchReadBlobsRequest, BatchUpdateBlobsRequest, Command, Directory,
     ExecutedActionMetadata, FileNode, GetActionResultRequest, GetCapabilitiesRequest, OutputFile,
@@ -14,7 +13,6 @@ pub use build::bazel::remote::execution::v2::{
 };
 pub use google::bytestream::{ReadRequest, WriteRequest, byte_stream_client::ByteStreamClient};
 use itertools::{Itertools, chain};
-use tokio::fs::File;
 
 pub type BazelDigest = build::bazel::remote::execution::v2::Digest;
 pub type BazelMessageDigest = BazelDigest;
@@ -22,10 +20,6 @@ pub type BazelBlobDigest = BazelDigest;
 pub type Duration = prost_types::Duration;
 
 impl BazelDigest {
-    pub async fn for_file(file: File) -> Result<Self> {
-        Ok(Digest::for_file(file).await?.into())
-    }
-
     pub fn for_bytes(bytes: impl AsRef<[u8]>) -> Self {
         Digest::for_bytes(bytes).into()
     }

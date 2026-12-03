@@ -15,10 +15,10 @@ use crate::types::{
 use crate::{
     BoxedSandbox, CGroup, GITIGNORE_FILENAME, Scheduler, TmpDirSandbox, WasiSandbox,
     bazel_remote_exec, config, create_cgroup, exec_action_with_sandbox,
-    exec_action_without_sandbox, get_execution_result_from_cache, is_file_executable,
-    select_cache_dir, select_sandbox_dir, write_gitignore,
+    exec_action_without_sandbox, get_execution_result_from_cache, select_cache_dir,
+    select_sandbox_dir, write_gitignore,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use itertools::{Itertools, chain};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -489,19 +489,7 @@ impl Razel {
                 let path = file.path.clone();
                 let tx = tx_option.clone().unwrap();
                 tokio::spawn(async move {
-                    let result = async {
-                        let file = tokio::fs::File::open(&path)
-                            .await
-                            .map_err(|e| anyhow!("open({path:?}): {e}"))?;
-                        let is_executable = is_file_executable(&file)
-                            .await
-                            .map_err(|e| anyhow!("is_file_executable({path:?}): {e}"))?;
-                        let digest = Digest::for_file(file)
-                            .await
-                            .map_err(|e| anyhow!("Digest::for_file({path:?}): {e}"))?;
-                        Ok((digest, is_executable))
-                    }
-                    .await;
+                    let result = Digest::for_path(&path).await;
                     tx.send((id, result)).await.ok();
                 });
                 return;
