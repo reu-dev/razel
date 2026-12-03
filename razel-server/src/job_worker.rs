@@ -167,12 +167,10 @@ impl JobWorker {
 
     fn new_wasi_sandbox(&self, target: &Target, files: &[File]) -> BoxedSandbox {
         let cache = &self.cache;
-        // other inputs are read from the workspace, see WasiExecutor
         let inputs = target
             .inputs
             .iter()
             .map(|x| &files[*x])
-            .filter(|x| x.path.starts_with(OUT_DIR))
             .map(|x| {
                 (
                     x.path.clone(),

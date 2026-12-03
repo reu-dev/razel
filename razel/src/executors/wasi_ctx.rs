@@ -114,9 +114,9 @@ impl Access {
 /// wasmtime-wasi's `wasi_snapshot_preview1` file system functions, see [`Self::linker()`].
 ///
 /// WASI grants permissions only per preopened directory, which is too coarse for razel:
-/// - read dirs are opened from the workspace, a module could read any file below them (e.g. `.git`)
-/// - inputs are hardlinked into the writable sandbox dir, a module could modify the originals
-///   (workspace files or cache files)
+/// - inputs are hardlinked into the sandbox dir, a module could modify the originals (workspace
+///   files or cache files) if they are in a dir preopened for writing, i.e. next to an output
+/// - in dirs preopened for writing, a module could create, overwrite or delete undeclared files
 ///
 /// The guard checks path based functions against the declared inputs and outputs of the target:
 /// - reading (`path_open`, `path_filestat_get`, `path_readlink`): declared files and their parent
@@ -135,7 +135,8 @@ impl Access {
 /// wasmtime checks in addition, e.g. writing via a read-only preopen fails although allowed here.
 /// fd based functions need an fd from `path_open` and are therefore covered as well.
 ///
-/// Not covered: `fd_readdir` lists undeclared files, but they cannot be opened.
+/// Not covered: `fd_readdir` lists undeclared files, but they cannot be opened. With sandbox, the
+/// preopened dirs contain only declared files anyway.
 ///
 /// Denied accesses are recorded, see [`Self::denials_message()`].
 ///
