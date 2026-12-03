@@ -1,11 +1,10 @@
 use anyhow::{Context, Result, bail};
-use razel::cli::parse_cli;
+use razel::cli::ParsedCli;
 use razel::metadata::JunitWriter;
 use razel::{Razel, RemoteExecArgs};
 use tracing::debug;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_new(
@@ -24,16 +23,29 @@ async fn main() -> Result<()> {
         std::process::exit(1);
     }));
 
-    let mut razel = Razel::new();
+    // before parsing the command line, which reads options also from env vars
     dotenv_flow::dotenv_flow().context("Failed to read .env file")?;
-    let Some(run_args) = parse_cli(
+    let cli = ParsedCli::new(
         std::env::args_os()
             .map(|x| x.into_string().unwrap())
             .collect(),
-        &mut razel,
-    )
-    .await?
-    else {
+    );
+    // a single target doesn't need worker threads, starting and joining them costs ~0.5 ms
+    let mut runtime = if cli.is_single_target() {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    runtime
+        .enable_all()
+        .build()
+        .context("Failed to create async runtime")?
+        .block_on(run(cli))
+}
+
+async fn run(cli: ParsedCli) -> Result<()> {
+    let mut razel = Razel::new();
+    let Some(run_args) = cli.apply(&mut razel).await? else {
         return Ok(());
     };
     if let Some(junit_path) = run_args.junit {
@@ -157,7 +169,7 @@ mod main {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     #[serial]
     async fn command_ok() {
         test_main(
@@ -172,7 +184,7 @@ mod main {
         .await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     #[serial]
     async fn command_fail() {
         test_main(
@@ -187,7 +199,7 @@ mod main {
         .await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     #[serial]
     async fn command_with_rule() {
         // without declared files, nothing is preopened and the module can't open its input
@@ -213,7 +225,7 @@ mod main {
     }
 
     /// Rerun a WASI target with the command line shown by razel
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     #[serial]
     async fn command_keeps_out_dir() {
         razel::test_utils::setup_tracing();
@@ -297,13 +309,13 @@ mod main {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     #[serial]
     async fn command_writes_outputs_in_place_native() {
         command_writes_outputs_in_place(&["cmake", "-E", "copy"]).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     #[serial]
     async fn command_writes_outputs_in_place_wasi() {
         let cp_wasm = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
@@ -313,7 +325,7 @@ mod main {
         command_writes_outputs_in_place(&[cp_wasm.to_str().unwrap()]).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     #[serial]
     async fn task_ok() {
         test_main(
@@ -334,7 +346,7 @@ mod main {
         .await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     #[serial]
     async fn task_fail() {
         test_main(
