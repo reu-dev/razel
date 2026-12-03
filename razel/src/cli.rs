@@ -208,7 +208,7 @@ pub async fn parse_cli(args: Vec<String>, razel: &mut Razel) -> Result<Option<Ru
             cache_args,
             remote_exec_args,
         } => {
-            razel.single_target = true;
+            razel.set_single_target();
             parse_command(razel, &Rules::new(), "command".into(), command)?;
             Some(RunArgs {
                 verbose: true,
@@ -218,7 +218,7 @@ pub async fn parse_cli(args: Vec<String>, razel: &mut Razel) -> Result<Option<Ru
             })
         }
         CliCommands::Task(task) => {
-            razel.single_target = true;
+            razel.set_single_target();
             razel.push_task("task".to_string(), task_args(args), task, vec![])?;
             Some(RunArgs {
                 verbose: true,
@@ -326,19 +326,20 @@ mod tests {
         builder.targets[0].kind.args_with_executable()
     }
 
+    /// The command line of a task shown by razel can be rerun with the same cache key.
     #[tokio::test]
     async fn task_args_are_independent_of_source() {
         let dir = new_tmp_dir!();
-        let output = dir.join("out.txt").to_str().unwrap().to_string();
+        let output = Path::new(crate::config::OUT_DIR)
+            .join(dir.join("out.txt"))
+            .to_str()
+            .unwrap()
+            .to_string();
         let expected = [
             "razel".to_string(),
             "task".into(),
             "write-file".into(),
-            Path::new(crate::config::OUT_DIR)
-                .join(&output)
-                .to_str()
-                .unwrap()
-                .into(),
+            output.clone(),
             "a".into(),
         ];
         for argv0 in ["razel", "razel.exe", "/path/to/razel"] {

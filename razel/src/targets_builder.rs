@@ -6,7 +6,7 @@ use crate::{config, normalize_path, replace_path_in_args};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use itertools::{Itertools, chain};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ pub struct TargetsBuilder {
     pub files: Vec<File>,
     /// maps paths relative to current_dir (without out_dir prefix) to FileId
     pub file_by_path: HashMap<PathBuf, FileId>,
+    /// files pushed as output, also before their target is pushed, unlike `creator_for_file`
+    output_files: HashSet<FileId>,
     pub creator_for_file: HashMap<FileId, TargetId>,
     pub target_by_name: HashMap<String, TargetId>,
     system_executable_by_name: HashMap<String, FileId>,
@@ -48,6 +50,7 @@ impl TargetsBuilder {
             targets: vec![],
             files: vec![],
             file_by_path: Default::default(),
+            output_files: Default::default(),
             creator_for_file: Default::default(),
             target_by_name: Default::default(),
             system_executable_by_name: Default::default(),
@@ -417,7 +420,7 @@ impl TargetsBuilder {
             path = x.into();
         }
         if let Some(id) = self.file_by_path.get(&path) {
-            if !self.files[*id].path.starts_with(&self.out_dir) {
+            if !self.output_files.contains(id) {
                 bail!(
                     "File {:?} cannot be output, already input of another target",
                     path
@@ -430,6 +433,7 @@ impl TargetsBuilder {
         self.files.push(File::new(id, path_with_out_dir, None));
         let old = self.file_by_path.insert(path, id);
         assert!(old.is_none());
+        self.output_files.insert(id);
         Ok(id)
     }
 
@@ -595,6 +599,63 @@ mod tests {
             paths,
             ["file", "file2", "stdout"].map(|x| b.out_dir.join(x))
         );
+    }
+
+    /// Single target: output paths are kept as given, also with out_dir prefix
+    #[test]
+    fn output_file_paths_with_empty_out_dir() {
+        let mut b = TargetsBuilder::new();
+        b.out_dir = PathBuf::new();
+        let mut c = command("a", "diff");
+        c.outputs = vec!["file".into(), "sub/file2".into(), "razel-out/file3".into()];
+        c.stdout = Some("stdout".into());
+        let a = b.push_json_command(c).unwrap();
+        let paths = b.targets[a]
+            .outputs
+            .iter()
+            .map(|x| b.files[*x].path.clone())
+            .collect_vec();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("file"),
+                Path::new("sub").join("file2"),
+                Path::new("razel-out").join("file3"),
+                PathBuf::from("stdout"),
+            ]
+        );
+    }
+
+    #[test]
+    fn input_and_output_at_same_path() {
+        for out_dir in [PathBuf::from(config::OUT_DIR), PathBuf::new()] {
+            // same target
+            let mut b = TargetsBuilder::new();
+            b.out_dir = out_dir.clone();
+            let mut c = command("a", "diff");
+            c.inputs = vec!["file".into()];
+            c.outputs = vec!["file".into()];
+            assert!(b.push_json_command(c).is_err(), "{out_dir:?}");
+            // input of another target
+            let mut b = TargetsBuilder::new();
+            b.out_dir = out_dir.clone();
+            let mut c = command("a", "diff");
+            c.inputs = vec!["file".into()];
+            b.push_json_command(c).unwrap();
+            let mut c = command("b", "diff");
+            c.stdout = Some("file".into());
+            assert!(b.push_json_command(c).is_err(), "{out_dir:?}");
+            // output of another target can be used as input
+            let mut b = TargetsBuilder::new();
+            b.out_dir = out_dir.clone();
+            let mut c = command("a", "diff");
+            c.outputs = vec!["file".into()];
+            let a = b.push_json_command(c).unwrap();
+            let mut c = command("b", "diff");
+            c.inputs = vec!["file".into()];
+            let b_id = b.push_json_command(c).unwrap();
+            assert_eq!(b.targets[a].outputs, b.targets[b_id].inputs, "{out_dir:?}");
+        }
     }
 
     /// Executables created by other targets must keep their dependency through razel.jsonl
