@@ -199,7 +199,36 @@ enum SystemCommand {
 }
 
 pub async fn parse_cli(args: Vec<String>, razel: &mut Razel) -> Result<Option<RunArgs>> {
-    let cli = Cli::parse_from(args.iter());
+    ParsedCli::new(args).apply(razel).await
+}
+
+/// Command line parsed without applying it, e.g. to choose the async runtime first.
+pub struct ParsedCli {
+    cli: Cli,
+    args: Vec<String>,
+}
+
+impl ParsedCli {
+    /// Exits the process on parse errors, `--help` and `--version`.
+    pub fn new(args: Vec<String>) -> Self {
+        let cli = Cli::parse_from(args.iter());
+        Self { cli, args }
+    }
+
+    /// Returns true for running a single command or task, e.g. `razel command`.
+    pub fn is_single_target(&self) -> bool {
+        matches!(
+            self.cli.command,
+            CliCommands::Command { .. } | CliCommands::Task(_)
+        )
+    }
+
+    pub async fn apply(self, razel: &mut Razel) -> Result<Option<RunArgs>> {
+        apply_cli(self.cli, self.args, razel).await
+    }
+}
+
+async fn apply_cli(cli: Cli, args: Vec<String>, razel: &mut Razel) -> Result<Option<RunArgs>> {
     Ok(match cli.command {
         CliCommands::Command {
             command,
