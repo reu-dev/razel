@@ -127,9 +127,9 @@ impl Access {
 /// - `path_link`, `path_symlink`, `path_rename`, `path_remove_directory`, `*_filestat_set_times`:
 ///   denied, not needed by simple modules
 ///
-/// The path is joined to the guest path of its directory fd and normalized lexically (`.`, `..`).
-/// Guest paths of preopens are relative to the workspace, so the result is compared directly with
-/// the declared paths. The guard tracks the path of every fd opened by `path_open` and follows
+/// The path is joined to the guest path of its directory fd and normalized lexically (`.`, `..`),
+/// see [`join_guest_path()`]. Guest paths of preopens are relative to the workspace, so the result
+/// is compared directly with the declared paths. The guard tracks the path of every fd opened by `path_open` and follows
 /// `fd_close` and `fd_renumber`, so moving fds around does not confuse it.
 /// Other spellings of a declared path (e.g. letter case) are denied, never allowed.
 /// wasmtime checks in addition, e.g. writing via a read-only preopen fails although allowed here.
@@ -147,8 +147,8 @@ impl Access {
 pub struct GuardedWasiCtx {
     pub wasi: WasiP1Ctx,
     rules: Arc<AccessRules>,
-    /// guest path of directory and file fds, relative to the workspace
-    fds: HashMap<u32, PathBuf>,
+    /// guest path of directory and file fds, relative to the workspace, see [`join_guest_path()`]
+    fds: HashMap<u32, String>,
     denials: Vec<String>,
     skipped_denials: usize,
 }
@@ -159,8 +159,7 @@ impl GuardedWasiCtx {
         let fds = (FIRST_PREOPEN_FD..)
             .zip(preopens)
             .map(|(fd, guest)| {
-                let path = normalize_relative_path(Path::new(guest))
-                    .expect("preopen guest path must be relative");
+                let path = join_guest_path("", guest).expect("invalid preopen guest path");
                 (fd, path)
             })
             .collect();
@@ -208,6 +207,34 @@ impl GuardedWasiCtx {
     }
 }
 
+/// Joins a guest `path` to the guest path `dir` of its directory fd and resolves `.` and `..`
+/// lexically. Returns the `/` separated path relative to the workspace, or why it is denied.
+///
+/// Guest paths are WASI paths, they must not be parsed as host paths: on Windows, `D:` would be
+/// a drive prefix replacing `dir`. But the host does interpret them when opening files: on Windows,
+/// `\` is a separator as well and `:` starts a drive prefix or an alternate data stream.
+/// Therefore `\` is handled as separator and `:` is denied on Windows.
+fn join_guest_path(dir: &str, path: &str) -> Result<String, &'static str> {
+    let is_separator = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    if path.starts_with(is_separator) {
+        return Err("outside of workspace");
+    }
+    let mut components = vec![];
+    for component in dir.split(is_separator).chain(path.split(is_separator)) {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.pop().is_none() {
+                    return Err("outside of workspace");
+                }
+            }
+            _ if cfg!(windows) && component.contains(':') => return Err("invalid path"),
+            _ => components.push(component),
+        }
+    }
+    Ok(components.join("/"))
+}
+
 /// Returns the normalized path if `access` is allowed, otherwise the errno to return.
 fn check(
     caller: &mut Caller<'_, GuardedWasiCtx>,
@@ -215,7 +242,7 @@ fn check(
     fd: i32,
     path_ptr: i32,
     path_len: i32,
-) -> Result<PathBuf, i32> {
+) -> Result<String, i32> {
     let Some(path) = read_guest_str(caller, path_ptr, path_len) else {
         return Err(ERRNO_ILSEQ);
     };
@@ -223,18 +250,19 @@ fn check(
     let Some(dir) = state.fds.get(&(fd as u32)) else {
         return Err(ERRNO_BADF);
     };
-    // an absolute `path` replaces `dir` and is rejected by normalize_relative_path()
-    let Some(normalized) = normalize_relative_path(&dir.join(&path)) else {
-        state.deny(format!("{} {path}: outside of workspace", access.verb()));
-        return Err(ERRNO_NOTCAPABLE);
+    let normalized = match join_guest_path(dir, &path) {
+        Ok(x) => x,
+        Err(reason) => {
+            state.deny(format!("{} {path}: {reason}", access.verb()));
+            return Err(ERRNO_NOTCAPABLE);
+        }
     };
-    if state.rules.allows(access, &normalized) {
+    if state.rules.allows(access, Path::new(&normalized)) {
         Ok(normalized)
     } else {
         state.deny(format!(
-            "{} {}: {}",
+            "{} {normalized}: {}",
             access.verb(),
-            normalized.display(),
             access.reason()
         ));
         Err(access.errno())
@@ -479,5 +507,25 @@ mod tests {
         assert!(!allows(Access::Delete, "in.txt"));
         assert!(allows(Access::CreateDir, "razel-out/sub"));
         assert!(!allows(Access::CreateDir, "razel-out/other"));
+    }
+
+    #[test]
+    fn join_guest_path() {
+        let j = super::join_guest_path;
+        assert_eq!(j("", "a/b"), Ok("a/b".into()));
+        assert_eq!(j("", "."), Ok("".into()));
+        assert_eq!(j("razel-out", "./x//../y/"), Ok("razel-out/y".into()));
+        assert_eq!(j("razel-out", "../a"), Ok("a".into()));
+        assert_eq!(j("razel-out", "../../a"), Err("outside of workspace"));
+        assert_eq!(j("razel-out", "/a"), Err("outside of workspace"));
+        if cfg!(windows) {
+            assert_eq!(j("razel-out", "a\\..\\b"), Ok("razel-out/b".into()));
+            assert_eq!(j("razel-out", "\\a"), Err("outside of workspace"));
+            assert_eq!(j("", "D:/a"), Err("invalid path"));
+            assert_eq!(j("razel-out", "x:stream"), Err("invalid path"));
+        } else {
+            assert_eq!(j("razel-out", "a\\..\\b"), Ok("razel-out/a\\..\\b".into()));
+            assert_eq!(j("", "D:/a"), Ok("D:/a".into()));
+        }
     }
 }
