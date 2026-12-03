@@ -25,8 +25,6 @@ enum CliCommands {
         command: CommandArgs,
         #[clap(flatten)]
         cache_args: CacheArgs,
-        #[clap(flatten)]
-        remote_exec_args: RemoteExecCliArgs,
     },
     /// Execute a single task
     #[clap(subcommand)]
@@ -206,14 +204,12 @@ pub async fn parse_cli(args: Vec<String>, razel: &mut Razel) -> Result<Option<Ru
         CliCommands::Command {
             command,
             cache_args,
-            remote_exec_args,
         } => {
             razel.set_single_target();
             parse_command(razel, &Rules::new(), "command".into(), command)?;
             Some(RunArgs {
                 verbose: true,
                 cache_args,
-                remote_exec_args,
                 ..Default::default()
             })
         }
