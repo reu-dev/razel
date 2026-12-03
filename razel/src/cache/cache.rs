@@ -1,5 +1,5 @@
 use crate::SandboxDir;
-use crate::bazel_remote_exec::{ActionResult, OutputFile};
+use crate::bazel_remote_exec::{ActionResult, OutputFile, message_to_pb_buf};
 use crate::cache::{BlobDigest, GrpcRemoteCache, LocalCache, MessageDigest};
 use crate::types::{CacheHit, DigestHash, File};
 use anyhow::{Context, Result, bail};
@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::task::spawn_blocking;
 use tonic::transport::Uri;
 use tracing::info;
 
@@ -166,13 +167,25 @@ impl Cache {
         sandbox_dir: &SandboxDir,
         use_remote_cache: bool,
     ) -> Result<()> {
-        let files = self
-            .prepare_files_to_push(action_result, sandbox_dir)
-            .await?;
+        let files = self.files_to_push(action_result, sandbox_dir);
+        // without mutex lock
+        let files = {
+            let local_cache = self.local_cache.clone();
+            let message_digest = message_digest.clone();
+            let action_result_buf = message_to_pb_buf(action_result);
+            spawn_blocking(move || {
+                for file in &files {
+                    if file.out_path.is_symlink() {
+                        bail!("output file must not be a symlink: {:?}", file.out_path);
+                    }
+                    LocalCache::prepare_file_to_move_std(&file.out_path)?;
+                }
+                local_cache.push_action_result_std(&message_digest, &action_result_buf)?;
+                Ok(files)
+            })
+            .await??
+        };
         let mut remote_cache = self.remote_cache.as_ref().filter(|_| use_remote_cache);
-        self.local_cache
-            .push_action_result(message_digest, action_result)
-            .await?;
         if let Some(remote_cache) = remote_cache {
             remote_cache.push_action_result(message_digest.clone(), action_result.clone());
         }
@@ -181,22 +194,52 @@ impl Cache {
             remote_cache.take();
         }
         let mut cas_states = self.cas_states.lock().await;
+        let to_move = files
+            .iter()
+            .filter(|file| {
+                cas_states
+                    .get(&file.digest.hash)
+                    .is_none_or(|x| *x == CacheState::New)
+            })
+            .unique_by(|file| &file.digest.hash)
+            .map(|file| (file.out_path.clone(), file.digest.clone()))
+            .collect_vec();
+        if !to_move.is_empty() {
+            let local_cache = self.local_cache.clone();
+            spawn_blocking(move || -> Result<_> {
+                for (out_path, digest) in to_move {
+                    local_cache
+                        .move_file_into_cache_std(&out_path, &digest)
+                        .context("move_output_file_into_cache()")?;
+                }
+                Ok(())
+            })
+            .await??;
+        }
         for file in files {
             let cas_state = cas_states
                 .entry(file.digest.hash.clone())
                 .or_insert(CacheState::New);
-            Self::push_file(&self.local_cache, remote_cache, file, cas_state).await?;
+            if *cas_state == CacheState::New {
+                // moved above
+                *cas_state = CacheState::LocallyCreatedButNotUploaded;
+            }
+            if cas_state.is_upload_needed()
+                && let Some(remote_cache) = remote_cache
+            {
+                remote_cache.push_blob(file.digest, file.cas_path);
+                *cas_state = CacheState::LocallyCreatedAndUploaded;
+            }
         }
         Ok(())
     }
 
-    /// To be called before Self::push_file() without mutex lock
-    async fn prepare_files_to_push(
+    fn files_to_push(
         &self,
         action_result: &ActionResult,
         sandbox_dir: &SandboxDir,
-    ) -> Result<Vec<PushFileData>> {
-        let files = action_result
+    ) -> Vec<PushFileData> {
+        action_result
             .output_files
             .iter()
             .map(|file| PushFileData {
@@ -204,42 +247,11 @@ impl Cache {
                 out_path: sandbox_dir.join(&file.path),
                 cas_path: self.local_cache.cas_path(file.digest.as_ref().unwrap()),
             })
-            .collect_vec();
-        for file in &files {
-            if file.out_path.is_symlink() {
-                bail!("output file must not be a symlink: {:?}", file.out_path);
-            }
-            self.local_cache
-                .prepare_file_to_move(&file.out_path)
-                .await?;
-        }
-        Ok(files)
-    }
-
-    async fn push_file(
-        local_cache: &LocalCache,
-        remote_cache: Option<&GrpcRemoteCache>,
-        file: PushFileData,
-        cas_state: &mut CacheState,
-    ) -> Result<()> {
-        if *cas_state == CacheState::New {
-            local_cache
-                .move_file_into_cache(&file.out_path, &file.digest)
-                .await
-                .context("move_output_file_into_cache()")?;
-            *cas_state = CacheState::LocallyCreatedButNotUploaded;
-        }
-        if cas_state.is_upload_needed()
-            && let Some(remote_cache) = remote_cache
-        {
-            remote_cache.push_blob(file.digest, file.cas_path);
-            *cas_state = CacheState::LocallyCreatedAndUploaded;
-        }
-        Ok(())
+            .collect_vec()
     }
 
     // TODO integrate in other functions?
-    pub async fn link_output_files_into_out_dir(&self, files: &Vec<File>) -> Result<()> {
+    pub async fn link_output_files_into_out_dir(&self, files: &[File]) -> Result<()> {
         self.local_cache
             .link_output_files_into_out_dir(files, &self.out_dir)
             .await

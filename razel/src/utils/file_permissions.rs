@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use std::fs::Metadata;
 use std::path::Path;
 use tokio::fs::File;
+use tokio::task::spawn_blocking;
 
 #[cfg(target_family = "unix")]
 pub fn is_executable(metadata: &Metadata) -> bool {
@@ -29,28 +30,16 @@ pub async fn make_file_executable(_file: &File) -> Result<()> {
     Ok(())
 }
 
-pub async fn set_file_readonly(path: &Path) -> Result<()> {
-    let mut perms = tokio::fs::metadata(path).await?.permissions();
+pub fn set_file_readonly_std(path: &Path) -> Result<()> {
+    let mut perms = std::fs::metadata(path)?.permissions();
     perms.set_readonly(true);
-    tokio::fs::set_permissions(path, perms).await?;
+    std::fs::set_permissions(path, perms)?;
     Ok(())
 }
 
 pub async fn force_remove_file(path: impl AsRef<Path>) -> Result<()> {
-    let path = path.as_ref();
-    if tokio::fs::remove_file(path).await.is_err() {
-        if let Ok(metadata) = tokio::fs::metadata(path).await {
-            drop_readonly_flag(path, metadata)
-                .await
-                .with_context(|| format!("drop_readonly_flag() {path:?}"))?;
-            tokio::fs::remove_file(path)
-                .await
-                .with_context(|| format!("remove_file() {path:?}"))?;
-        } else {
-            // file does not exist
-        }
-    }
-    Ok(())
+    let path = path.as_ref().to_path_buf();
+    spawn_blocking(move || force_remove_file_std(path)).await?
 }
 
 pub fn force_remove_file_std(path: impl AsRef<Path>) -> Result<()> {
@@ -64,25 +53,6 @@ pub fn force_remove_file_std(path: impl AsRef<Path>) -> Result<()> {
             // file does not exist
         }
     }
-    Ok(())
-}
-
-#[cfg(target_family = "unix")]
-pub async fn drop_readonly_flag(path: &Path, metadata: Metadata) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = metadata.permissions();
-    let mode = permissions.mode() | 0o600;
-    permissions.set_mode(mode);
-    tokio::fs::set_permissions(path, permissions).await?;
-    Ok(())
-}
-
-#[cfg(not(target_family = "unix"))]
-pub async fn drop_readonly_flag(path: &Path, metadata: Metadata) -> Result<()> {
-    let mut permissions = metadata.permissions();
-    #[allow(clippy::permissions_set_readonly_false)] // this is the non-unix code
-    permissions.set_readonly(false);
-    tokio::fs::set_permissions(path, permissions).await?;
     Ok(())
 }
 
