@@ -3,8 +3,8 @@ use crate::cache::DigestData;
 use crate::config::LinkType;
 use crate::types::{Digest, File};
 use crate::{
-    force_hardlink_std, force_remove_file, force_remove_file_std, force_symlink_std,
-    set_file_readonly_std, write_gitignore,
+    force_hardlink_to_canonical_std, force_remove_file, force_remove_file_std,
+    force_symlink_to_canonical_std, set_file_readonly_std, write_gitignore,
 };
 use anyhow::{Context, Result, bail};
 use itertools::Itertools;
@@ -28,6 +28,9 @@ impl LocalCache {
         let cas_dir = dir.join("cas");
         std::fs::create_dir_all(&ac_dir)?;
         std::fs::create_dir_all(&cas_dir)?;
+        // allows linking CAS files without canonicalizing each path
+        let cas_dir = std::fs::canonicalize(&cas_dir)
+            .with_context(|| format!("canonicalize() {cas_dir:?}"))?;
         write_gitignore(&dir);
         Ok(Self {
             dir,
@@ -147,9 +150,10 @@ impl LocalCache {
         spawn_blocking(move || {
             for (cas_path, out_path) in links {
                 tracing::trace!(?cas_path, ?out_path);
+                // cas_path is canonical because cas_dir is
                 match crate::config::OUT_DIR_LINK_TYPE {
-                    LinkType::Hardlink => force_hardlink_std(&cas_path, &out_path)?,
-                    LinkType::Symlink => force_symlink_std(&cas_path, &out_path)?,
+                    LinkType::Hardlink => force_hardlink_to_canonical_std(&cas_path, &out_path)?,
+                    LinkType::Symlink => force_symlink_to_canonical_std(&cas_path, &out_path)?,
                 }
             }
             Ok(())
