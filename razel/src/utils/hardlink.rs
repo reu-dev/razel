@@ -1,33 +1,17 @@
-use crate::force_remove_file;
-use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
-use tokio::fs;
+use crate::force_link_std;
+use anyhow::{Context, Result};
+use std::path::Path;
+use tokio::task::spawn_blocking;
 
 /// Force creating a hardlink: overwrite existing file and create parent directories
-pub async fn force_hardlink(src: &PathBuf, dst: &PathBuf) -> Result<()> {
-    {
-        if src == dst {
-            bail!("hardlink dst must not equal src");
-        }
-        let src_abs = fs::canonicalize(&src)
-            .await
-            .with_context(|| format!("canonicalize() {src:?}"))?;
-        if let Ok(existing) = fs::read_link(&dst).await
-            && existing == src_abs
-        {
-            return Ok(());
-        }
-        force_remove_file(&dst).await?; // to avoid hard_link() fail with "File exists"
-        let parent = dst.parent().unwrap();
-        fs::create_dir_all(&parent)
-            .await
-            .with_context(|| format!("fs::create_dir_all() {parent:?}"))?;
-        fs::hard_link(&src_abs, dst)
-            .await
-            .with_context(|| format!("fs::hard_link() {src_abs:?} -> {dst:?}"))
-    }
-    .with_context(|| format!("force_hardlink() {src:?} -> {dst:?}"))?;
-    Ok(())
+pub async fn force_hardlink(src: &Path, dst: &Path) -> Result<()> {
+    let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
+    spawn_blocking(move || force_hardlink_std(&src, &dst)).await?
+}
+
+pub fn force_hardlink_std(src: &Path, dst: &Path) -> Result<()> {
+    force_link_std(src, dst, |src, dst| std::fs::hard_link(src, dst))
+        .with_context(|| format!("force_hardlink() {src:?} -> {dst:?}"))
 }
 
 #[cfg(test)]

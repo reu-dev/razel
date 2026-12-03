@@ -3,8 +3,9 @@ use anyhow::bail;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
-use tokio::fs;
+use tokio::task::spawn_blocking;
 
 pub type BoxedSandbox = Box<dyn Sandbox + Send>;
 
@@ -41,6 +42,39 @@ impl TmpDirSandbox {
             inputs,
         }
     }
+
+    fn create_std(
+        ws_dir: &Path,
+        tmp_dir: &Path,
+        inputs: &[PathBuf],
+        outputs: &[PathBuf],
+    ) -> Result<()> {
+        fs::create_dir_all(tmp_dir)
+            .with_context(|| format!("Failed to create sandbox dir: {tmp_dir:?}"))?;
+        for input in inputs {
+            if input.is_absolute() || input.starts_with("..") {
+                bail!("TmpDirSandbox input file has scary path: {input:?}");
+            }
+            let ws_path = ws_dir.join(input);
+            let tmp_path = tmp_dir.join(input);
+            match crate::config::SANDBOX_LINK_TYPE {
+                LinkType::Hardlink => crate::force_hardlink_std(&ws_path, &tmp_path),
+                LinkType::Symlink => crate::force_symlink_std(&ws_path, &tmp_path),
+            }
+            .with_context(|| format!("link input file into sandbox: {ws_path:?} -> {tmp_path:?}"))?
+        }
+        create_output_dirs(tmp_dir, outputs)
+    }
+}
+
+fn create_output_dirs(tmp_dir: &Path, outputs: &[PathBuf]) -> Result<()> {
+    for output in outputs {
+        let output_abs = tmp_dir.join(output);
+        let dir = output_abs.parent().unwrap();
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create sandbox output dir: {dir:?}"))?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -50,46 +84,33 @@ impl Sandbox for TmpDirSandbox {
     }
 
     async fn create(&self, outputs: &[PathBuf]) -> Result<&PathBuf> {
-        fs::create_dir_all(&self.tmp_dir)
-            .await
-            .with_context(|| format!("Failed to create sandbox dir: {:?}", self.tmp_dir))?;
-        for input in &self.inputs {
-            if input.is_absolute() || input.starts_with("..") {
-                bail!("TmpDirSandbox input file has scary path: {input:?}");
-            }
-            let ws_path = self.ws_dir.join(input);
-            let tmp_path = self.tmp_dir.join(input);
-            match crate::config::SANDBOX_LINK_TYPE {
-                LinkType::Hardlink => crate::force_hardlink(&ws_path, &tmp_path).await,
-                LinkType::Symlink => crate::force_symlink(&ws_path, &tmp_path).await,
-            }
-            .with_context(|| format!("link input file into sandbox: {ws_path:?} -> {tmp_path:?}"))?
-        }
-        for output in outputs {
-            let output_abs = self.tmp_dir.join(output);
-            let dir = output_abs.parent().unwrap();
-            fs::create_dir_all(&dir)
-                .await
-                .with_context(|| format!("Failed to create sandbox output dir: {dir:?}"))?;
-        }
+        let ws_dir = self.ws_dir.clone();
+        let tmp_dir = self.tmp_dir.clone();
+        let inputs = self.inputs.clone();
+        let outputs = outputs.to_vec();
+        spawn_blocking(move || Self::create_std(&ws_dir, &tmp_dir, &inputs, &outputs)).await??;
         Ok(&self.tmp_dir)
     }
 
     async fn move_output_files_into_out_dir(&self, output_paths: &[PathBuf]) -> Result<()> {
-        for output in output_paths {
-            let ws_path = self.ws_dir.join(output);
-            let tmp_path = self.tmp_dir.join(output);
-            tokio::fs::rename(&tmp_path, &ws_path)
-                .await
-                .with_context(|| {
+        let ws_dir = self.ws_dir.clone();
+        let tmp_dir = self.tmp_dir.clone();
+        let output_paths = output_paths.to_vec();
+        spawn_blocking(move || {
+            for output in output_paths {
+                let ws_path = ws_dir.join(&output);
+                let tmp_path = tmp_dir.join(&output);
+                fs::rename(&tmp_path, &ws_path).with_context(|| {
                     format!("move_output_files_into_out_dir {tmp_path:?} -> {output:?}")
                 })?;
-        }
-        Ok(())
+            }
+            Ok(())
+        })
+        .await?
     }
 
     async fn destroy(&self) -> Result<()> {
-        fs::remove_dir_all(&self.tmp_dir)
+        tokio::fs::remove_dir_all(&self.tmp_dir)
             .await
             .with_context(|| format!("Failed to remove sandbox dir: {:?}", self.tmp_dir))?;
         Ok(())
@@ -123,30 +144,28 @@ impl Sandbox for WasiSandbox {
     }
 
     async fn create(&self, outputs: &[PathBuf]) -> Result<&PathBuf> {
-        let tmp_dir = &self.tmp_dir_sandbox.tmp_dir;
-        fs::create_dir_all(&tmp_dir)
-            .await
-            .with_context(|| format!("Failed to create sandbox dir: {tmp_dir:?}"))?;
-        for (input, cas_path) in &self.inputs {
-            if input.is_absolute() || input.starts_with("..") {
-                bail!("WasiSandbox input file has scary path: {input:?}");
+        let ws_dir = self.tmp_dir_sandbox.ws_dir.clone();
+        let tmp_dir = self.tmp_dir_sandbox.tmp_dir.clone();
+        let inputs = self.inputs.clone();
+        let outputs = outputs.to_vec();
+        spawn_blocking(move || {
+            fs::create_dir_all(&tmp_dir)
+                .with_context(|| format!("Failed to create sandbox dir: {tmp_dir:?}"))?;
+            for (input, cas_path) in &inputs {
+                if input.is_absolute() || input.starts_with("..") {
+                    bail!("WasiSandbox input file has scary path: {input:?}");
+                }
+                let src = if let Some(cas_path) = cas_path {
+                    cas_path.to_path_buf()
+                } else {
+                    ws_dir.join(input)
+                };
+                hardlink_or_copy(&src, &tmp_dir.join(input))?;
             }
-            let src = if let Some(cas_path) = cas_path {
-                cas_path.to_path_buf()
-            } else {
-                self.tmp_dir_sandbox.ws_dir.join(input)
-            };
-            let tmp_path = self.dir().join(input);
-            hardlink_or_copy(&src, &tmp_path).await?;
-        }
-        for output in outputs {
-            let output_abs = self.dir().join(output);
-            let dir = output_abs.parent().unwrap();
-            fs::create_dir_all(&dir)
-                .await
-                .with_context(|| format!("Failed to create sandbox output dir: {dir:?}"))?;
-        }
-        Ok(tmp_dir)
+            create_output_dirs(&tmp_dir, &outputs)
+        })
+        .await??;
+        Ok(&self.tmp_dir_sandbox.tmp_dir)
     }
 
     async fn move_output_files_into_out_dir(&self, output_paths: &[PathBuf]) -> Result<()> {
@@ -161,8 +180,8 @@ impl Sandbox for WasiSandbox {
 }
 
 /// Hardlinks `src` to `dst`, copies it if both are on different devices, e.g. with `--cache-dir`
-async fn hardlink_or_copy(src: &PathBuf, dst: &PathBuf) -> Result<()> {
-    let Err(error) = crate::force_hardlink(src, dst).await else {
+fn hardlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    let Err(error) = crate::force_hardlink_std(src, dst) else {
         return Ok(());
     };
     let crosses_devices = error
@@ -173,7 +192,6 @@ async fn hardlink_or_copy(src: &PathBuf, dst: &PathBuf) -> Result<()> {
         return Err(error);
     }
     fs::copy(src, dst)
-        .await
         .with_context(|| format!("copy input file into sandbox: {src:?} -> {dst:?}"))?;
     Ok(())
 }

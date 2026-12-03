@@ -1,42 +1,48 @@
-use crate::force_remove_file;
+use crate::force_remove_file_std;
 use anyhow::{Context, Result, bail};
 use std::io;
-use std::path::PathBuf;
-use tokio::fs;
+use std::path::Path;
+use tokio::task::spawn_blocking;
 
 /// Force creating a symlink: overwrite existing file and create parent directories
-pub async fn force_symlink(src: &PathBuf, dst: &PathBuf) -> Result<()> {
-    {
-        if src == dst {
-            bail!("symlink dst must not equal src: {src:?}");
-        }
-        let src_abs = fs::canonicalize(&src)
-            .await
-            .with_context(|| format!("canonicalize() {src:?}"))?;
-        if let Ok(existing) = fs::read_link(&dst).await
-            && existing == src_abs
-        {
-            return Ok(());
-        }
-        force_remove_file(&dst).await?; // to avoid symlink() fail with "File exists"
-        let parent = dst.parent().unwrap();
-        fs::create_dir_all(&parent)
-            .await
-            .with_context(|| format!("fs::create_dir_all() {parent:?}"))?;
-        symlink_file(&src_abs, dst)
-            .with_context(|| format!("symlink_file() {src_abs:?} -> {dst:?}"))
+pub async fn force_symlink(src: &Path, dst: &Path) -> Result<()> {
+    let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
+    spawn_blocking(move || force_symlink_std(&src, &dst)).await?
+}
+
+pub fn force_symlink_std(src: &Path, dst: &Path) -> Result<()> {
+    force_link_std(src, dst, symlink_file)
+        .with_context(|| format!("force_symlink() {src:?} -> {dst:?}"))
+}
+
+/// Canonicalizes `src` and links it to `dst`: overwrites an existing file and creates parent directories
+pub(crate) fn force_link_std(
+    src: &Path,
+    dst: &Path,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    if src == dst {
+        bail!("link dst must not equal src: {src:?}");
     }
-    .with_context(|| format!("force_symlink() {src:?} -> {dst:?}"))?;
-    Ok(())
+    let src_abs = std::fs::canonicalize(src).with_context(|| format!("canonicalize() {src:?}"))?;
+    if let Ok(existing) = std::fs::read_link(dst)
+        && existing == src_abs
+    {
+        return Ok(());
+    }
+    force_remove_file_std(dst)?; // to avoid link() fail with "File exists"
+    let parent = dst.parent().unwrap();
+    std::fs::create_dir_all(parent).with_context(|| format!("create_dir_all() {parent:?}"))?;
+    link(&src_abs, dst).with_context(|| format!("link {src_abs:?} -> {dst:?}"))
 }
 
 #[cfg(target_family = "windows")]
-fn symlink_file(src: &PathBuf, dst: &PathBuf) -> io::Result<()> {
+fn symlink_file(src: &Path, dst: &Path) -> io::Result<()> {
     std::os::windows::fs::symlink_file(src, dst)
 }
 
 #[cfg(target_family = "unix")]
-fn symlink_file(src: &PathBuf, dst: &PathBuf) -> io::Result<()> {
+fn symlink_file(src: &Path, dst: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(src, dst)
 }
 

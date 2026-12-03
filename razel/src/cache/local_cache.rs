@@ -2,11 +2,16 @@ use crate::bazel_remote_exec::{ActionResult, message_to_pb_buf};
 use crate::cache::DigestData;
 use crate::config::LinkType;
 use crate::types::{Digest, File};
-use crate::{force_remove_file, set_file_readonly, write_gitignore};
+use crate::{
+    force_hardlink_std, force_remove_file, force_remove_file_std, force_symlink_std,
+    set_file_readonly_std, write_gitignore,
+};
 use anyhow::{Context, Result, bail};
+use itertools::Itertools;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
+use tokio::task::spawn_blocking;
 use tracing::instrument;
 use tracing::warn;
 
@@ -58,19 +63,30 @@ impl LocalCache {
             .with_context(|| format!("push_action_result(): {path:?}"))
     }
 
+    pub fn push_action_result_std(&self, digest: &impl DigestData, buf: &[u8]) -> Result<()> {
+        let path = self.ac_dir.join(digest.hash());
+        std::fs::write(&path, buf).with_context(|| format!("push_action_result(): {path:?}"))
+    }
+
     pub async fn is_blob_cached(&self, digest: &impl DigestData) -> bool {
         let path = self.cas_path(digest);
-        if let Ok(metadata) = tokio::fs::metadata(&path).await {
+        let size = digest.size() as u64;
+        spawn_blocking(move || Self::is_blob_cached_std(&path, size))
+            .await
+            .unwrap_or(false)
+    }
+
+    fn is_blob_cached_std(path: &Path, exp_size: u64) -> bool {
+        if let Ok(metadata) = std::fs::metadata(path) {
             if !metadata.permissions().readonly() {
                 // readonly flag was removed - assume file was modified
-                force_remove_file(path).await.ok();
+                force_remove_file_std(path).ok();
                 return false;
             }
             let act_size = metadata.len();
-            let exp_size = digest.size() as u64;
             if act_size != exp_size {
                 warn!("OutputFile has wrong size (act: {act_size}, exp:{exp_size}): {path:?}");
-                force_remove_file(path).await.ok();
+                force_remove_file_std(path).ok();
                 return false;
             }
             true
@@ -80,25 +96,35 @@ impl LocalCache {
     }
 
     /// To be called before Self::move_file_into_cache() without mutex lock
-    pub async fn prepare_file_to_move(&self, src: &PathBuf) -> Result<()> {
-        set_file_readonly(src)
-            .await
-            .with_context(|| format!("Error in set_readonly {src:?}"))
+    pub async fn prepare_file_to_move(&self, src: &Path) -> Result<()> {
+        let src = src.to_path_buf();
+        spawn_blocking(move || Self::prepare_file_to_move_std(&src)).await?
+    }
+
+    pub fn prepare_file_to_move_std(src: &Path) -> Result<()> {
+        set_file_readonly_std(src).with_context(|| format!("Error in set_readonly {src:?}"))
     }
 
     /// Self::prepare_file_to_move() must have been called before
     #[instrument(skip_all)]
-    pub async fn move_file_into_cache(&self, src: &PathBuf, digest: &Digest) -> Result<PathBuf> {
+    pub async fn move_file_into_cache(&self, src: &Path, digest: &Digest) -> Result<PathBuf> {
+        let this = self.clone();
+        let src = src.to_path_buf();
+        let digest = digest.clone();
+        spawn_blocking(move || this.move_file_into_cache_std(&src, &digest)).await?
+    }
+
+    pub fn move_file_into_cache_std(&self, src: &Path, digest: &Digest) -> Result<PathBuf> {
         let dst = self.cas_path(digest);
         tracing::trace!(?src, ?dst);
-        match tokio::fs::rename(src, &dst).await {
+        match std::fs::rename(src, &dst) {
             Ok(()) => {}
             Err(e) => {
-                if !self.is_blob_cached(digest).await {
+                if !Self::is_blob_cached_std(&dst, digest.size() as u64) {
                     return Err(e).with_context(|| format!("mv {src:?} -> {dst:?}"));
                 }
                 // behave like src was moved
-                force_remove_file(src).await?;
+                force_remove_file_std(src)?;
             }
         }
         Ok(dst)
@@ -107,19 +133,28 @@ impl LocalCache {
     #[instrument(skip_all)]
     pub async fn link_output_files_into_out_dir(
         &self,
-        files: &Vec<File>,
+        files: &[File],
         out_dir: &Path,
     ) -> Result<()> {
-        for file in files {
-            let cas_path = self.cas_path(file.digest.as_ref().unwrap());
-            let out_path = out_dir.join(&file.path);
-            tracing::trace!(?cas_path, ?out_path);
-            match crate::config::OUT_DIR_LINK_TYPE {
-                LinkType::Hardlink => crate::force_hardlink(&cas_path, &out_path).await?,
-                LinkType::Symlink => crate::force_symlink(&cas_path, &out_path).await?,
+        let links = files
+            .iter()
+            .map(|file| {
+                let cas_path = self.cas_path(file.digest.as_ref().unwrap());
+                let out_path = out_dir.join(&file.path);
+                (cas_path, out_path)
+            })
+            .collect_vec();
+        spawn_blocking(move || {
+            for (cas_path, out_path) in links {
+                tracing::trace!(?cas_path, ?out_path);
+                match crate::config::OUT_DIR_LINK_TYPE {
+                    LinkType::Hardlink => force_hardlink_std(&cas_path, &out_path)?,
+                    LinkType::Symlink => force_symlink_std(&cas_path, &out_path)?,
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await?
     }
 
     async fn try_read_pb_file<T: prost::Message + Default>(path: &PathBuf) -> Result<Option<T>> {
@@ -158,7 +193,7 @@ mod tests {
         let src = src_dir.join_and_write_file("some-output-file", "some content");
         let dst_dir = new_tmp_dir!();
         let dst = dst_dir.join("file-in-cache");
-        set_file_readonly(&src).await.unwrap();
+        set_file_readonly_std(&src).unwrap();
         let src_mtime = src.metadata().unwrap().modified().unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         tokio::fs::rename(&src, &dst).await.unwrap();
