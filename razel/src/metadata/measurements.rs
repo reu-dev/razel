@@ -6,12 +6,34 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::LazyLock;
+
+static MEASUREMENT_REGEXES: LazyLock<[Regex; 4]> = LazyLock::new(|| {
+    [
+        // see https://cmake.org/cmake/help/latest/command/ctest_test.html#additional-test-measurements
+        Regex::new(
+            r#"<CTestMeasurement\s+type="[^"]+"\s+name="(?P<key>[^"]+)">(?P<value>[^<]+)</CTestMeasurement>"#,
+        ).unwrap(),
+        Regex::new(
+            r#"<CTestMeasurement\s+name="(?P<key>[^"]+)"\s+type="[^"]+">(?P<value>[^<]+)</CTestMeasurement>"#,
+        ).unwrap(),
+        // <DartMeasurement> is an old version of <CTestMeasurement>
+        Regex::new(
+            r#"<DartMeasurement\s+type="[^"]+"\s+name="(?P<key>[^"]+)">(?P<value>[^<]+)</DartMeasurement>"#,
+        ).unwrap(),
+        Regex::new(
+            r#"<DartMeasurement\s+name="(?P<key>[^"]+)"\s+type="[^"]+">(?P<value>[^<]+)</DartMeasurement>"#,
+        ).unwrap(),
+    ]
+});
+
+/// Substring of all measurements, to skip the regexes for most outputs.
+const MEASUREMENT_END_TAG_SUFFIX: &str = "Measurement>";
 
 /// Parses and collects measurements for all execution results and writes a csv file.
 ///
 /// Cols for command name and execution status are added automatically.
 pub struct Measurements {
-    re: Vec<Regex>,
     /// measurement names with col index
     cols: HashMap<String, usize>,
     rows: Vec<Vec<String>>,
@@ -20,22 +42,6 @@ pub struct Measurements {
 impl Measurements {
     pub fn new() -> Self {
         Self {
-            re: vec![
-                // see https://cmake.org/cmake/help/latest/command/ctest_test.html#additional-test-measurements
-                Regex::new(
-                    r#"<CTestMeasurement\s+type="[^"]+"\s+name="(?P<key>[^"]+)">(?P<value>[^<]+)</CTestMeasurement>"#,
-                ).unwrap(),
-                Regex::new(
-                    r#"<CTestMeasurement\s+name="(?P<key>[^"]+)"\s+type="[^"]+">(?P<value>[^<]+)</CTestMeasurement>"#,
-                ).unwrap(),
-                // <DartMeasurement> is an old version of <CTestMeasurement>
-                Regex::new(
-                    r#"<DartMeasurement\s+type="[^"]+"\s+name="(?P<key>[^"]+)">(?P<value>[^<]+)</DartMeasurement>"#,
-                ).unwrap(),
-                Regex::new(
-                    r#"<DartMeasurement\s+name="(?P<key>[^"]+)"\s+type="[^"]+">(?P<value>[^<]+)</DartMeasurement>"#,
-                ).unwrap(),
-            ],
             cols: HashMap::from([("command".into(), 0), ("status".into(), 1)]),
             rows: vec![],
         }
@@ -61,7 +67,10 @@ impl Measurements {
     fn capture(&mut self, text: &str) -> (Vec<String>, Map<String, Value>) {
         let mut vec: Vec<String> = vec![];
         let mut map: Map<String, Value> = Default::default();
-        for re in &self.re {
+        if !text.contains(MEASUREMENT_END_TAG_SUFFIX) {
+            return (vec, map);
+        }
+        for re in MEASUREMENT_REGEXES.iter() {
             for captures in re.captures_iter(text) {
                 let keys_len = self.cols.len();
                 let col = *self
