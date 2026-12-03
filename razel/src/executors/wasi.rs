@@ -1,9 +1,9 @@
 use crate::SandboxDir;
-use crate::config::OUT_DIR;
 use crate::executors::wasi_ctx::{AccessRules, GuardedWasiCtx};
 use crate::executors::{ExecutionResult, ExecutionStatus};
+use crate::normalize_relative_path;
 use crate::types::{CommandTarget, File, Target};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use itertools::Itertools;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -65,17 +65,26 @@ impl SharedWasiExecutorState {
     }
 }
 
-/// WASI filesystem:
-/// - parent dirs of inputs outside OUT_DIR: preopen from workspace for reading
-/// - inputs in OUT_DIR: hardlinked into sandbox_dir/OUT_DIR, because the workspace OUT_DIR contains
-///   symlinks into the cache, which WASI does not follow
-/// - preopen sandbox_dir/OUT_DIR for writing if there are outputs, otherwise for reading
-/// - `GuardedWasiCtx` restricts access to the declared inputs and outputs
+/// WASI filesystem, only the sandbox dir is opened, never the workspace:
+/// - all inputs are hardlinked into the sandbox dir by `WasiSandbox`, this also resolves symlinks
+///   into the cache, which WASI does not follow
+/// - parent dirs of outputs: preopen from the sandbox dir for writing
+/// - other parent dirs of inputs: preopen from the sandbox dir for reading
+/// - `GuardedWasiCtx` restricts access to the declared inputs and outputs, this also protects
+///   hardlinked inputs in a dir preopened for writing
+///
+/// A preopen maps one guest dir to one host dir, therefore inputs cannot be read from the
+/// workspace: with an input and an output in the same dir, it would have to be both. This is
+/// needed for a single target (`razel command`, `razel task`), whose outputs have no `razel-out`
+/// prefix, e.g. `-i in.txt -o out.txt` needs guest dir `.` for reading and writing.
+/// A sandbox is mandatory, the `no-sandbox` tag is rejected for WASI targets.
 pub struct WasiExecutor {
     state: SharedWasiExecutorState,
     command: CommandTarget,
+    /// parent dirs of inputs which are not in `write_dirs`, relative to the workspace
     read_dirs: Vec<PathBuf>,
-    write_dir: bool,
+    /// parent dirs of outputs written by the module, relative to the workspace
+    write_dirs: Vec<PathBuf>,
     access_rules: Arc<AccessRules>,
 }
 
@@ -99,21 +108,16 @@ impl WasiExecutor {
             .map(|x| files[*x].path.clone())
             .filter(|x| !redirects.iter().any(|r| r.as_ref() == Some(x)))
             .collect_vec();
-        let mut read_dirs = vec![];
-        for input in &inputs {
-            let mut dir = input.parent().unwrap().to_path_buf();
-            if dir.as_os_str().is_empty() {
-                dir = ".".into();
-            }
-            if !read_dirs.contains(&dir) {
-                read_dirs.push(dir);
-            }
-        }
+        let write_dirs = parent_dirs(&outputs);
+        let read_dirs = parent_dirs(&inputs)
+            .into_iter()
+            .filter(|x| !write_dirs.contains(x))
+            .collect();
         Self {
             state,
             command: command.clone(),
             read_dirs,
-            write_dir: !outputs.is_empty(),
+            write_dirs,
             access_rules: Arc::new(AccessRules::new(&inputs, &outputs)),
         }
     }
@@ -133,7 +137,7 @@ impl WasiExecutor {
                 };
             }
         };
-        self.wasi_exec(module, ws_dir, sandbox_dir)
+        self.wasi_exec(module, sandbox_dir)
             .await
             .unwrap_or_else(|error| ExecutionResult {
                 status: ExecutionStatus::FailedToStart,
@@ -145,12 +149,11 @@ impl WasiExecutor {
     async fn wasi_exec(
         &self,
         module: InstancePre<GuardedWasiCtx>,
-        ws_dir: &Path,
         sandbox_dir: &SandboxDir,
     ) -> Result<ExecutionResult> {
         let (ctx, preopens, stdout, stderr) = self
-            .create_wasi_ctx(ws_dir, sandbox_dir)
-            .with_context(|| format!("ws_dir: {ws_dir:?}, sandbox_dir: {sandbox_dir:?}"))
+            .create_wasi_ctx(sandbox_dir)
+            .with_context(|| format!("sandbox_dir: {sandbox_dir:?}"))
             .context("Error in create_wasi_ctx()")?;
         let state = GuardedWasiCtx::new(ctx, self.access_rules.clone(), &preopens);
         let mut store = Store::new(module.module().engine(), state);
@@ -215,9 +218,12 @@ impl WasiExecutor {
 
     fn create_wasi_ctx(
         &self,
-        ws_dir: &Path,
         sandbox_dir: &SandboxDir,
     ) -> Result<(WasiP1Ctx, Vec<String>, MemoryOutputPipe, MemoryOutputPipe)> {
+        // without sandbox dir, the dirs would be opened from the current dir
+        let Some(sandbox_dir) = &sandbox_dir.dir else {
+            bail!("WASI executor requires a sandbox dir");
+        };
         let stdout = MemoryOutputPipe::new(4096);
         let stderr = MemoryOutputPipe::new(4096);
         let mut builder = WasiCtxBuilder::new();
@@ -230,23 +236,42 @@ impl WasiExecutor {
         for (k, v) in &self.command.env {
             builder.env(k, v);
         }
-        for dir in self.read_dirs.iter().filter(|x| !x.starts_with(OUT_DIR)) {
-            assert!(dir.is_relative());
-            let guest_dir = wasi_path(dir.to_str().unwrap());
-            preopen_dir_for_read(&mut builder, &ws_dir.join(dir), &guest_dir)?;
+        for dir in &self.read_dirs {
+            let guest_dir = guest_dir(dir)?;
+            preopen_dir_for_read(&mut builder, &sandbox_dir.join(dir), &guest_dir)?;
             preopens.push(guest_dir);
         }
-        if self.write_dir {
-            preopen_dir_for_write(&mut builder, &sandbox_dir.join(OUT_DIR), OUT_DIR)?;
-            preopens.push(OUT_DIR.into());
-        } else if self.read_dirs.iter().any(|x| x.starts_with(OUT_DIR)) {
-            // input files in OUT_DIR are linked into the sandbox
-            preopen_dir_for_read(&mut builder, &sandbox_dir.join(OUT_DIR), OUT_DIR)?;
-            preopens.push(OUT_DIR.into());
+        for dir in &self.write_dirs {
+            let guest_dir = guest_dir(dir)?;
+            preopen_dir_for_write(&mut builder, &sandbox_dir.join(dir), &guest_dir)?;
+            preopens.push(guest_dir);
         }
         let ctx = builder.build_p1();
         Ok((ctx, preopens, stdout, stderr))
     }
+}
+
+/// Unique parent dirs of `paths` in order of appearance, `.` for paths without parent
+fn parent_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(|x| match x.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+            _ => PathBuf::from("."),
+        })
+        .unique()
+        .collect()
+}
+
+/// Guest path of a preopened dir. Must not leave the sandbox dir, because it is joined to it.
+fn guest_dir(dir: &Path) -> Result<String> {
+    if normalize_relative_path(dir).is_none() {
+        bail!("WASI dir must be relative and within the workspace: {dir:?}");
+    }
+    let dir = dir
+        .to_str()
+        .with_context(|| format!("WASI dir is not valid UTF-8: {dir:?}"))?;
+    Ok(wasi_path(dir))
 }
 
 #[cfg(target_family = "windows")]
@@ -292,6 +317,7 @@ fn preopen_dir_for_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::OUT_DIR;
     use crate::new_tmp_dir;
     use crate::test_utils::ensure_files_are_equal;
     use crate::types::TargetKind;
@@ -375,11 +401,11 @@ mod tests {
             ..Default::default()
         };
         let executor = executor_for_command(command(Some(&stdout)), &[], &[&stdout, &stderr]);
-        assert!(!executor.write_dir);
+        assert!(executor.write_dirs.is_empty());
         assert!(!executor.access_rules.allows_write(Path::new(&stdout)));
         // without redirect, the same file is a regular output
         let executor = executor_for_command(command(None), &[], &[&stdout, &stderr, &output]);
-        assert!(executor.write_dir);
+        assert_eq!(executor.write_dirs, [PathBuf::from(OUT_DIR)]);
         assert!(executor.access_rules.allows_write(Path::new(&stdout)));
         assert!(executor.access_rules.allows_write(Path::new(&output)));
         assert!(!executor.access_rules.allows_write(Path::new(&stderr)));
@@ -407,7 +433,7 @@ mod tests {
         let workspace_dir = new_tmp_dir!();
         let sandbox_dir = new_tmp_dir!();
         let out_file = format!("{OUT_DIR}/{DST_PATH}");
-        let src = workspace_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
+        let src = sandbox_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
         let dst = sandbox_dir.join_and_create_parent(&out_file);
         let executor = cp_executor(
             vec![SRC_PATH.into(), out_file.clone()],
@@ -450,8 +476,8 @@ mod tests {
         let workspace_dir = new_tmp_dir!();
         let sandbox_dir = new_tmp_dir!();
         let out_file = format!("{OUT_DIR}/{DST_PATH}");
-        workspace_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
-        workspace_dir.join_and_write_file("undeclared", SOURCE_CONTENTS);
+        sandbox_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
+        sandbox_dir.join_and_write_file("undeclared", SOURCE_CONTENTS);
         sandbox_dir.join_and_create_parent(&out_file);
         let executor = cp_executor(
             vec!["undeclared".into(), out_file.clone()],
@@ -473,82 +499,97 @@ mod tests {
         );
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum InputLocation {
-        Workspace,
-        OutDir,
-        OutDirSubdir,
-        OutDirAndWorkspace,
-    }
-
-    /// Input files in workspace and OUT_DIR must be readable with and without declared output files.
+    /// Inputs and outputs with and without OUT_DIR prefix, in the same or in different dirs.
+    /// Writing the output must fail if it is not declared.
     #[tokio::test]
     async fn cp_input_output() {
-        use InputLocation::*;
-        for input_location in [Workspace, OutDir, OutDirSubdir, OutDirAndWorkspace] {
-            for write_dir in [true, false] {
-                test_cp_input_output(input_location, write_dir).await;
+        let state = SharedWasiExecutorState::new();
+        let in_files = [
+            SRC_PATH.to_string(),
+            format!("sub/{SRC_PATH}"),
+            format!("{OUT_DIR}/{SRC_PATH}"),
+            format!("{OUT_DIR}/sub/{SRC_PATH}"),
+        ];
+        let out_files = [
+            DST_PATH.to_string(),
+            format!("sub/{DST_PATH}"),
+            format!("{OUT_DIR}/{DST_PATH}"),
+            format!("{OUT_DIR}/sub/{DST_PATH}"),
+        ];
+        for in_file in &in_files {
+            for out_file in &out_files {
+                for declare_output in [true, false] {
+                    test_cp_input_output(&state, in_file, out_file, declare_output).await;
+                }
             }
         }
     }
 
-    async fn test_cp_input_output(input_location: InputLocation, write_dir: bool) {
-        let case = format!("input_location: {input_location:?}, write_dir: {write_dir}");
+    async fn test_cp_input_output(
+        state: &SharedWasiExecutorState,
+        in_file: &str,
+        out_file: &str,
+        declare_output: bool,
+    ) {
+        let case = format!("in: {in_file}, out: {out_file}, declare_output: {declare_output}");
         let workspace_dir = new_tmp_dir!();
         let sandbox_dir = new_tmp_dir!();
-        let out_file = format!("{OUT_DIR}/{DST_PATH}");
-        let (in_file, inputs): (String, Vec<String>) = match input_location {
-            InputLocation::Workspace => {
-                workspace_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
-                (SRC_PATH.into(), vec![SRC_PATH.into()])
-            }
-            InputLocation::OutDir => {
-                let in_file = format!("{OUT_DIR}/{SRC_PATH}");
-                sandbox_dir.join_and_write_file(&in_file, SOURCE_CONTENTS);
-                (in_file.clone(), vec![in_file])
-            }
-            InputLocation::OutDirSubdir => {
-                let in_file = format!("{OUT_DIR}/sub/{SRC_PATH}");
-                sandbox_dir.join_and_write_file(&in_file, SOURCE_CONTENTS);
-                (in_file.clone(), vec![in_file])
-            }
-            InputLocation::OutDirAndWorkspace => {
-                let in_file = format!("{OUT_DIR}/{SRC_PATH}");
-                // the workspace input results in preopening the workspace dir as well
-                workspace_dir.join_and_write_file(SRC_PATH, "OTHER");
-                if write_dir {
-                    // output content proves that the sandbox file was read
-                    workspace_dir.join_and_write_file(&in_file, "STALE_WORKSPACE_CONTENTS");
-                }
-                // else reading via workspace preopen must fail because the file is missing there
-                sandbox_dir.join_and_write_file(&in_file, SOURCE_CONTENTS);
-                (in_file.clone(), vec![SRC_PATH.into(), in_file])
-            }
-        };
-        let dst = sandbox_dir.join_and_create_parent(&out_file);
-        let inputs = inputs.iter().map(String::as_str).collect_vec();
-        let outputs = if write_dir {
-            vec![out_file.as_str()]
+        let src = sandbox_dir.join_and_write_file(in_file, SOURCE_CONTENTS);
+        let dst = sandbox_dir.join_and_create_parent(out_file);
+        let outputs = if declare_output {
+            vec![out_file]
         } else {
             vec![]
         };
-        let executor = cp_executor(vec![in_file, out_file.clone()], &inputs, &outputs);
+        let mut executor = cp_executor(vec![in_file.into(), out_file.into()], &[in_file], &outputs);
+        executor.state = state.clone();
         let result = executor
             .exec(workspace_dir.dir(), &sandbox_dir.dir().into())
             .await;
-        println!("{case}: {result:?}");
-        if write_dir {
+        if declare_output {
             assert!(result.success(), "{case}: {result:?}");
             assert_eq!(fs::read_to_string(&dst).unwrap(), SOURCE_CONTENTS, "{case}");
         } else {
-            // reading input succeeds, writing output fails because it is not declared
-            assert!(!result.success(), "{case}");
+            assert!(!result.success(), "{case}: {result:?}");
             assert!(
                 stderr(&result).contains("error opening output file"),
                 "{case}: {}",
                 stderr(&result)
             );
+            assert!(!dst.exists(), "{case}");
         }
+        assert_eq!(fs::read_to_string(&src).unwrap(), SOURCE_CONTENTS, "{case}");
+        assert!(
+            fs::read_dir(workspace_dir.dir()).unwrap().next().is_none(),
+            "{case}"
+        );
+    }
+
+    /// Only the sandbox dir is opened: a declared input which exists only in the workspace,
+    /// e.g. because it was not linked into the sandbox, is not readable.
+    #[tokio::test]
+    async fn workspace_is_not_opened() {
+        let workspace_dir = new_tmp_dir!();
+        let sandbox_dir = new_tmp_dir!();
+        let in_file = ".git/config";
+        let out_file = format!("{OUT_DIR}/{DST_PATH}");
+        workspace_dir.join_and_write_file(in_file, SOURCE_CONTENTS);
+        sandbox_dir.join_and_create_parent(in_file);
+        let dst = sandbox_dir.join_and_create_parent(&out_file);
+        let executor = cp_executor(
+            vec![in_file.into(), out_file.clone()],
+            &[in_file],
+            &[&out_file],
+        );
+        let result = executor
+            .exec(workspace_dir.dir(), &sandbox_dir.dir().into())
+            .await;
+        println!("{result:?}");
+        assert!(!result.success());
+        assert!(stderr(&result).contains("error opening input file"));
+        // declared input, so no denial
+        assert_eq!(result.error, None);
+        assert!(!dst.exists());
     }
 
     #[tokio::test]
@@ -579,8 +620,8 @@ mod tests {
     async fn cp_write_outside_write_dir() {
         let workspace_dir = new_tmp_dir!();
         let sandbox_dir = new_tmp_dir!();
-        let out_file = DST_PATH; // writing outside razel-out should fail
-        workspace_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
+        let out_file = DST_PATH; // writing outside the declared output dir should fail
+        sandbox_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
         let declared_output = format!("{OUT_DIR}/{DST_PATH}");
         sandbox_dir.join_and_create_parent(&declared_output);
         let executor = cp_executor(
@@ -594,6 +635,7 @@ mod tests {
         println!("{result:?}");
         assert!(!result.success());
         assert!(stderr(&result).contains("error opening output file"));
+        assert!(!sandbox_dir.join(out_file).exists());
         assert!(!workspace_dir.join(out_file).exists());
     }
 
@@ -608,7 +650,7 @@ mod tests {
         let original = workspace_dir.join_and_write_file("original", "ORIGINAL");
         let sandbox_input = sandbox_dir.join_and_create_parent(&input);
         fs::hard_link(&original, &sandbox_input).unwrap();
-        workspace_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
+        sandbox_dir.join_and_write_file(SRC_PATH, SOURCE_CONTENTS);
         let executor = cp_executor(
             vec![SRC_PATH.into(), input.clone()],
             &[SRC_PATH, &input],
@@ -631,8 +673,8 @@ mod tests {
 
     /// The guard must follow fds moved by the module. Otherwise this module could write to the
     /// hardlinked input `razel-out/x` while the guard checks the declared output `razel-out/sub/x`:
-    /// 1. open dir `razel-out/sub` relative to fd 4 (sandbox OUT_DIR preopen) -> fd 5
-    /// 2. move fd 4 onto fd 5, which is now `razel-out`
+    /// 1. open dir `razel-out/sub` relative to fd 3 (`razel-out` preopen) -> fd 5
+    /// 2. move fd 3 onto fd 5, which is now `razel-out`
     /// 3. open `x` relative to fd 5 for writing
     ///
     /// The module exits with the errno of step 3, with 100/101 if step 1/2 fails.
@@ -649,10 +691,10 @@ mod tests {
   (data (i32.const 32) "x")
   (func (export "_start")
     ;; oflags DIRECTORY
-    (if (call $path_open (i32.const 4) (i32.const 0) (i32.const 16) (i32.const 3)
+    (if (call $path_open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 3)
           (i32.const 2) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 0))
       (then (call $proc_exit (i32.const 100))))
-    (if (call $fd_renumber (i32.const 4) (i32.load (i32.const 0)))
+    (if (call $fd_renumber (i32.const 3) (i32.load (i32.const 0)))
       (then (call $proc_exit (i32.const 101))))
     ;; oflags TRUNC, rights FD_WRITE
     (call $proc_exit (call $path_open (i32.load (i32.const 0)) (i32.const 0) (i32.const 32)
@@ -666,15 +708,22 @@ mod tests {
         .unwrap();
         let input = format!("{OUT_DIR}/x");
         let output = format!("{OUT_DIR}/sub/x");
+        // makes `razel-out` a write dir, although it contains the input
+        let other_output = format!("{OUT_DIR}/y");
         let original = workspace_dir.join_and_write_file("original", "ORIGINAL");
         fs::hard_link(&original, sandbox_dir.join_and_create_parent(&input)).unwrap();
         sandbox_dir.join_and_create_parent(&output);
-        // preopens: fd 3 = workspace dir (for "original"), fd 4 = sandbox OUT_DIR (for writing)
+        // preopens: fd 3 = `razel-out`, fd 4 = `razel-out/sub`, both for writing
         let executor = executor(
             "probe.wasm".into(), // relative to workspace_dir
             vec![],
-            &["original", &input],
-            &[&output],
+            &[&input],
+            &[&other_output, &output],
+        );
+        assert!(executor.read_dirs.is_empty());
+        assert_eq!(
+            executor.write_dirs,
+            [PathBuf::from(OUT_DIR), Path::new(OUT_DIR).join("sub")]
         );
         let result = executor
             .exec(workspace_dir.dir(), &sandbox_dir.dir().into())

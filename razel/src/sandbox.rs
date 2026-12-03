@@ -137,7 +137,7 @@ impl Sandbox for WasiSandbox {
                 self.tmp_dir_sandbox.ws_dir.join(input)
             };
             let tmp_path = self.dir().join(input);
-            crate::force_hardlink(&src, &tmp_path).await?;
+            hardlink_or_copy(&src, &tmp_path).await?;
         }
         for output in outputs {
             let output_abs = self.dir().join(output);
@@ -158,6 +158,24 @@ impl Sandbox for WasiSandbox {
     async fn destroy(&self) -> Result<()> {
         self.tmp_dir_sandbox.destroy().await
     }
+}
+
+/// Hardlinks `src` to `dst`, copies it if both are on different devices, e.g. with `--cache-dir`
+async fn hardlink_or_copy(src: &PathBuf, dst: &PathBuf) -> Result<()> {
+    let Err(error) = crate::force_hardlink(src, dst).await else {
+        return Ok(());
+    };
+    let crosses_devices = error
+        .chain()
+        .filter_map(|x| x.downcast_ref::<std::io::Error>())
+        .any(|x| x.kind() == std::io::ErrorKind::CrossesDevices);
+    if !crosses_devices {
+        return Err(error);
+    }
+    fs::copy(src, dst)
+        .await
+        .with_context(|| format!("copy input file into sandbox: {src:?} -> {dst:?}"))?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -273,5 +291,41 @@ mod tests {
             OUTPUT_FILE_CONTENT
         );
         sandbox.destroy().await.unwrap();
+    }
+
+    /// All inputs are hardlinked into the WasiSandbox, symlinks (into the cache) are resolved
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn wasi_sandbox_links_all_inputs() {
+        use std::os::unix::fs::MetadataExt;
+        let ws_dir = new_tmp_dir!();
+        let cache_dir = new_tmp_dir!();
+        let base_dir = new_tmp_dir!();
+        let ws_input = "in.txt";
+        let out_dir_input = "razel-out/sub/in.txt";
+        let output = PathBuf::from("out.txt");
+        let ws_file = ws_dir.join_and_write_file(ws_input, "WS");
+        let cache_file = cache_dir.join_and_write_file("cas-file", "CACHE");
+        // like razel-out links into the cache, absolute because the tmp dirs are relative
+        let cache_file = fs::canonicalize(cache_file).unwrap();
+        std::os::unix::fs::symlink(&cache_file, ws_dir.join_and_create_parent(out_dir_input))
+            .unwrap();
+        let sandbox = WasiSandbox::new(
+            ws_dir.dir().to_path_buf(),
+            base_dir.dir(),
+            "0",
+            vec![(ws_input.into(), None), (out_dir_input.into(), None)],
+        );
+        let sandbox_dir = sandbox
+            .create(std::slice::from_ref(&output))
+            .await
+            .unwrap()
+            .clone();
+        let ino = |path: &Path| fs::symlink_metadata(path).unwrap().ino();
+        assert_eq!(ino(&sandbox_dir.join(ws_input)), ino(&ws_file));
+        assert_eq!(ino(&sandbox_dir.join(out_dir_input)), ino(&cache_file));
+        assert!(sandbox_dir.join(output).parent().unwrap().is_dir());
+        sandbox.destroy().await.unwrap();
+        assert!(!sandbox_dir.exists());
     }
 }

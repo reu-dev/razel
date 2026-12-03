@@ -555,13 +555,10 @@ impl Razel {
     }
 
     fn new_wasi_sandbox(&self, target: &Target) -> BoxedSandbox {
-        // other inputs are read from the workspace, see WasiExecutor
         let inputs = target
             .inputs
             .iter()
-            .map(|x| &self.dep_graph.files[*x])
-            .filter(|x| x.path.starts_with(config::OUT_DIR))
-            .map(|x| (x.path.clone(), None))
+            .map(|x| (self.dep_graph.files[*x].path.clone(), None))
             .collect();
         Box::new(WasiSandbox::new(
             self.current_dir.clone(),
