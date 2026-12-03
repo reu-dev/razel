@@ -33,6 +33,10 @@ and uses it to execute the commands.
 Paths of inputs files are relative to the workspace (directory of `razel.jsonl`). Output files are created
 in `<cwd>/razel-out`. Additional metadata is written to `<cwd>/razel-out/razel-metadata`.
 
+A single command or task can be run with `razel command` or `razel task`, e.g.
+`razel command -i in.txt -o out.txt -- cp in.txt out.txt`. Their outputs are written to the paths as given, without
+`razel-out` prefix and without metadata.
+
 ### TypeScript API
 
 Install [Deno](https://deno.land/) to use the [TypeScript API](apis/deno/razel.ts).

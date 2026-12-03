@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **breaking**: `razel command` and `razel task` write outputs to the paths as given instead of `razel-out/<path>`;
+  paths with `razel-out/` prefix are kept as is
+
 ## [v0.5.7](https://github.com/reu-dev/razel/releases/tag/v0.5.7) - 2026-04-17
 
 ### Fixed

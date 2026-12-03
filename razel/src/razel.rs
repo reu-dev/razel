@@ -150,12 +150,24 @@ impl Razel {
         }
     }
 
+    /// Run a single target and write its outputs to the paths as given, without `razel-out/` prefix.
+    pub fn set_single_target(&mut self) {
+        let builder = self.targets_builder.as_mut().unwrap();
+        assert!(builder.targets.is_empty());
+        self.single_target = true;
+        self.out_dir = PathBuf::new();
+        builder.out_dir = PathBuf::new();
+    }
+
     pub fn add_log_writer(&mut self, writer: Box<dyn LogWriter>) {
         self.log_writers.push(writer);
     }
 
     /// Remove the binary directory
     pub fn clean(&self) {
+        if self.out_dir.as_os_str().is_empty() {
+            return;
+        }
         fs::remove_dir_all(&self.out_dir).ok();
     }
 
@@ -384,6 +396,7 @@ impl Razel {
         if self.single_target {
             return Ok(());
         }
+        assert!(!self.out_dir.as_os_str().is_empty());
         for entry in fs::read_dir(dir)? {
             if let Ok(path) = entry.map(|x| x.path()) {
                 if path.is_dir() {
@@ -404,6 +417,10 @@ impl Razel {
     }
 
     fn remove_outputs_of_not_run_actions_from_out_dir(&self) {
+        if self.single_target {
+            // outputs are in the workspace, don't remove files of the user
+            return;
+        }
         for target_id in self
             .dep_graph
             .waiting
@@ -506,7 +523,9 @@ impl Razel {
             fs::create_dir_all(x)
                 .with_context(|| format!("Failed to create output directory: {x:?}"))?;
         }
-        write_gitignore(&self.out_dir);
+        if !self.single_target {
+            write_gitignore(&self.out_dir);
+        }
         Ok(())
     }
 

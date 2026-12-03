@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod main {
+    use itertools::Itertools;
     use razel::cli::parse_cli;
     use razel::test_utils::ChangeDir;
     use razel::types::Tag;
@@ -259,6 +260,57 @@ mod main {
         assert_eq!(std::fs::read_to_string(&output_file).unwrap(), "input");
         assert!(unknown_file.exists());
         assert!(!out_dir.join("razel-metadata").exists());
+    }
+
+    /// `razel command` writes outputs to the paths as given, without `razel-out/` prefix
+    async fn command_writes_outputs_in_place(command: &[&str]) {
+        razel::test_utils::setup_tracing();
+        let tmp_dir = razel::new_tmp_dir!();
+        let _change_dir = ChangeDir::new(tmp_dir.dir());
+        std::fs::write("in.txt", "input").unwrap();
+        let args = [config::EXECUTABLE, "command", "-i", "in.txt"]
+            .into_iter()
+            .chain(["-o", "sub/out.txt", "--"])
+            .chain(command.iter().copied())
+            .chain(["in.txt", "sub/out.txt"])
+            .map(String::from)
+            .collect_vec();
+        for (read_cache, exp_cache_hits) in [(false, 0), (true, 1)] {
+            let mut razel = Razel::new();
+            razel.read_cache = read_cache;
+            parse_cli(args.clone(), &mut razel).await.unwrap().unwrap();
+            let stats = razel
+                .run(false, true, "", None, vec![], None, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                stats.exec,
+                SchedulerExecStats {
+                    succeeded: 1,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(stats.cache_hits, exp_cache_hits);
+            assert_eq!(std::fs::read_to_string("sub/out.txt").unwrap(), "input");
+            assert!(!Path::new(config::OUT_DIR).exists());
+            assert!(!Path::new(".gitignore").exists());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[serial]
+    async fn command_writes_outputs_in_place_native() {
+        command_writes_outputs_in_place(&["cmake", "-E", "copy"]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[serial]
+    async fn command_writes_outputs_in_place_wasi() {
+        let cp_wasm = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .parent()
+            .unwrap()
+            .join("examples/bin/wasm32-wasi/cp.wasm");
+        command_writes_outputs_in_place(&[cp_wasm.to_str().unwrap()]).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
