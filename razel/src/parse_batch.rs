@@ -18,6 +18,7 @@ pub fn parse_command(
 ) -> Result<()> {
     let CommandArgs {
         rule,
+        rules_file,
         inputs,
         outputs,
         command,
@@ -26,6 +27,11 @@ pub fn parse_command(
     let files = (!inputs.is_empty() || !outputs.is_empty())
         .then_some(ParseCommandResult { inputs, outputs });
     let mut rules = Cow::Borrowed(rules);
+    if let Some(rules_file) = rules_file {
+        // relative to the batch file, like the other paths of the command
+        let workspace_dir = &razel.targets_builder.as_ref().unwrap().workspace_dir;
+        rules.to_mut().read(&workspace_dir.join(rules_file))?;
+    }
     if let Some(rule) = rule {
         rules
             .to_mut()
@@ -35,9 +41,9 @@ pub fn parse_command(
     create_command(razel, &rules, name, command, files).context(context)
 }
 
-pub fn parse_batch_file(razel: &mut Razel, file_name: &String) -> Result<()> {
+pub fn parse_batch_file(razel: &mut Razel, file_name: &String, rules: &Rules) -> Result<()> {
     razel.set_workspace_dir(Path::new(file_name).parent().unwrap());
-    let mut rules = Rules::new();
+    let mut rules = rules.clone();
     let file = File::open(file_name).with_context(|| file_name.clone())?;
     let file_buffered = BufReader::new(file);
     let mut len: usize = 0;
@@ -152,6 +158,7 @@ fn parse_redirects(cmd: &mut Vec<String>) -> Result<(Option<String>, Option<Stri
 mod tests {
     use super::*;
     use crate::new_tmp_dir;
+    use std::path::PathBuf;
 
     #[test]
     fn batch_file_rule_applies_to_razel_command() {
@@ -161,7 +168,12 @@ mod tests {
             "# razel:rule copy <in> <out>\n# copy-in\nrazel command -- copy.wasm in out\n",
         );
         let mut razel = Razel::new();
-        parse_batch_file(&mut razel, &file.to_str().unwrap().to_string()).unwrap();
+        parse_batch_file(
+            &mut razel,
+            &file.to_str().unwrap().to_string(),
+            &Rules::new(),
+        )
+        .unwrap();
         let target = &razel.targets_builder.as_ref().unwrap().targets[0];
         assert_eq!(target.name, "copy-in");
         assert_eq!(target.inputs.len(), 1);
@@ -225,6 +237,64 @@ mod tests {
     }
 
     #[test]
+    fn command_rules_file() {
+        let dir = new_tmp_dir!();
+        let rules_file = dir.join_and_write_file(
+            "rules.txt",
+            "# comment\ntool -o <out> <in>...\n\ngen <> <out>\n",
+        );
+        let mut razel = Razel::new();
+        for (i, command) in [vec!["tool", "a", "b", "-o", "c"], vec!["gen", "x", "d"]]
+            .into_iter()
+            .enumerate()
+        {
+            let args = CommandArgs {
+                rule: None,
+                rules_file: Some(rules_file.clone()),
+                inputs: vec![],
+                outputs: vec![],
+                command: command.into_iter().map(Into::into).collect(),
+            };
+            parse_command(&mut razel, &Rules::new(), i.to_string(), args).unwrap();
+        }
+        let builder = razel.targets_builder.as_ref().unwrap();
+        let paths = |ids: &[usize]| {
+            ids.iter()
+                .map(|x| builder.files[*x].path.clone())
+                .collect_vec()
+        };
+        let out = |x: &str| builder.out_dir.join(x);
+        assert_eq!(
+            paths(&builder.targets[0].inputs),
+            ["a", "b"].map(PathBuf::from)
+        );
+        assert_eq!(paths(&builder.targets[0].outputs), [out("c")]);
+        assert_eq!(paths(&builder.targets[1].inputs), Vec::<PathBuf>::new());
+        assert_eq!(paths(&builder.targets[1].outputs), [out("d")]);
+    }
+
+    /// The rules file of a razel command within a batch file is relative to the batch file.
+    #[test]
+    fn batch_file_command_rules_file_in_sub_dir() {
+        let dir = new_tmp_dir!();
+        dir.join_and_write_file("sub/rules.txt", "tool <in> <out>\n");
+        let file = dir.join_and_write_file(
+            "sub/batch.sh",
+            "razel command --rules-file rules.txt -- tool a b\n",
+        );
+        let mut razel = Razel::new();
+        parse_batch_file(
+            &mut razel,
+            &file.to_str().unwrap().to_string(),
+            &Rules::new(),
+        )
+        .unwrap();
+        let target = &razel.targets_builder.as_ref().unwrap().targets[0];
+        assert_eq!(target.inputs.len(), 1);
+        assert_eq!(target.outputs.len(), 1);
+    }
+
+    #[test]
     fn batch_file_quoted_rule_arg() {
         let dir = new_tmp_dir!();
         let file = dir.join_and_write_file(
@@ -232,7 +302,12 @@ mod tests {
             "razel command -r \"copy <in> <out>\" -- copy.wasm in out\n",
         );
         let mut razel = Razel::new();
-        parse_batch_file(&mut razel, &file.to_str().unwrap().to_string()).unwrap();
+        parse_batch_file(
+            &mut razel,
+            &file.to_str().unwrap().to_string(),
+            &Rules::new(),
+        )
+        .unwrap();
         let target = &razel.targets_builder.as_ref().unwrap().targets[0];
         assert_eq!(target.inputs.len(), 1);
         assert_eq!(target.outputs.len(), 1);

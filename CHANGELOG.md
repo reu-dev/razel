@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `razel command --rules-file` and `razel import --rules-file` to read rules from a file
+
 ### Changed
 
 - **breaking**: `razel command` and `razel task` write outputs to the paths as given instead of `razel-out/<path>`;

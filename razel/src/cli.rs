@@ -46,6 +46,9 @@ enum CliCommands {
         /// razel.jsonl file to create
         #[clap(short, long, default_value = "razel.jsonl")]
         output: PathBuf,
+        /// File with rules for parsing batch files, one per line, e.g. "cp <in> <out>"
+        #[clap(short, long)]
+        rules_file: Vec<PathBuf>,
         /// Input files to parse commands from
         #[clap(required = true)]
         files: Vec<String>,
@@ -62,6 +65,9 @@ pub struct CommandArgs {
     /// Rule to parse input/output files from the command line, e.g. "cp <in> <out>"
     #[clap(short, long, conflicts_with_all = ["inputs", "outputs"])]
     pub rule: Option<String>,
+    /// File with rules, one per line, e.g. "cp <in> <out>"
+    #[clap(long, conflicts_with_all = ["inputs", "outputs"])]
+    pub rules_file: Option<PathBuf>,
     /// Input file
     #[clap(short = 'i', long = "input")]
     pub inputs: Vec<String>,
@@ -254,20 +260,24 @@ async fn apply_cli(cli: Cli, args: Vec<String>, razel: &mut Razel) -> Result<Opt
             if let Some(x) = &exec.run_args.http_remote_exec {
                 razel.set_http_remote_exec_config(x);
             }
-            apply_file(razel, &exec.file)?;
+            apply_file(razel, &exec.file, &Rules::new())?;
             apply_filter(razel, &exec.filter_args)?;
             Some(exec.run_args)
         }
         CliCommands::ListCommands { file, filter_args } => {
-            apply_file(razel, &file)?;
+            apply_file(razel, &file, &Rules::new())?;
             apply_filter(razel, &filter_args)?;
             Some(RunArgs {
                 no_execution: true,
                 ..Default::default()
             })
         }
-        CliCommands::Import { output, files } => {
-            import(razel, &output, files)?;
+        CliCommands::Import {
+            output,
+            rules_file,
+            files,
+        } => {
+            import(razel, &output, &rules_file, files)?;
             None
         }
         CliCommands::System(s) => {
@@ -311,10 +321,11 @@ fn task_args(args: Vec<String>) -> Vec<String> {
     args.into_iter().skip(1).collect()
 }
 
-fn apply_file(razel: &mut Razel, file: &String) -> Result<()> {
+/// Reads a razel.jsonl or batch file, `rules` are used for batch files.
+fn apply_file(razel: &mut Razel, file: &String, rules: &Rules) -> Result<()> {
     match Path::new(file).extension().and_then(OsStr::to_str) {
         Some("jsonl") => RazelJson::read(file, razel),
-        _ => parse_batch_file(razel, file),
+        _ => parse_batch_file(razel, file, rules),
     }
 }
 
@@ -330,9 +341,18 @@ fn apply_filter(razel: &mut Razel, filter: &FilterArgs) -> Result<()> {
     Ok(())
 }
 
-fn import(razel: &mut Razel, output: &Path, files: Vec<String>) -> Result<()> {
+fn import(
+    razel: &mut Razel,
+    output: &Path,
+    rules_files: &[PathBuf],
+    files: Vec<String>,
+) -> Result<()> {
+    let mut rules = Rules::new();
+    for rules_file in rules_files {
+        rules.read(rules_file)?;
+    }
     for file in files {
-        apply_file(razel, &file)?;
+        apply_file(razel, &file, &rules)?;
     }
     razel
         .targets_builder
@@ -345,6 +365,7 @@ fn import(razel: &mut Razel, output: &Path, files: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::new_tmp_dir;
+    use itertools::Itertools;
 
     fn args_with_executable(razel: &Razel) -> Vec<String> {
         let builder = razel.targets_builder.as_ref().unwrap();
@@ -377,14 +398,64 @@ mod tests {
         }
         let file = dir.join_and_write_file("batch.sh", "razel task write-file out.txt a");
         let mut razel = Razel::new();
-        apply_file(&mut razel, &file.to_str().unwrap().to_string()).unwrap();
+        apply_file(
+            &mut razel,
+            &file.to_str().unwrap().to_string(),
+            &Rules::new(),
+        )
+        .unwrap();
         assert_eq!(args_with_executable(&razel), expected);
         let file = dir.join_and_write_file(
             "razel.jsonl",
             r#"{"name":"a","task":"write-file","args":["out.txt","a"]}"#,
         );
         let mut razel = Razel::new();
-        apply_file(&mut razel, &file.to_str().unwrap().to_string()).unwrap();
+        apply_file(
+            &mut razel,
+            &file.to_str().unwrap().to_string(),
+            &Rules::new(),
+        )
+        .unwrap();
         assert_eq!(args_with_executable(&razel), expected);
+    }
+
+    fn files_of(razel: &Razel) -> Vec<(Vec<String>, Vec<PathBuf>, Vec<PathBuf>)> {
+        let builder = razel.targets_builder.as_ref().unwrap();
+        let paths = |ids: &[usize]| {
+            ids.iter()
+                .map(|x| builder.files[*x].path.clone())
+                .collect_vec()
+        };
+        builder
+            .targets
+            .iter()
+            .map(|t| {
+                (
+                    t.kind.args_with_executable(),
+                    paths(&t.inputs),
+                    paths(&t.outputs),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn import_rules_file_is_extended_by_batch_file_rules() {
+        let dir = new_tmp_dir!();
+        let rules_file = dir.join_and_write_file("rules.txt", "a <in> <out>\nb <in> <out>\n");
+        let batch_file =
+            dir.join_and_write_file("batch.sh", "# razel:rule b <out> <in>\na x y\nb z w\n");
+        let output = dir.join("razel.jsonl");
+        let mut razel = Razel::new();
+        import(
+            &mut razel,
+            &output,
+            &[rules_file],
+            vec![batch_file.to_str().unwrap().into()],
+        )
+        .unwrap();
+        let files = files_of(&razel);
+        assert_eq!(files[0].1, [dir.join("x")]);
+        assert_eq!(files[1].1, [dir.join("w")]);
     }
 }
