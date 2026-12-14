@@ -41,6 +41,10 @@ impl RazelJson {
         for target in targets.iter() {
             let json = match &target.kind {
                 TargetKind::Command(c) | TargetKind::Wasi(c) => {
+                    let output = |x: &Path| {
+                        output_path(x, out_dir)
+                            .with_context(|| format!("command {:?}", target.name))
+                    };
                     RazelJson::Command(RazelJsonCommand {
                         name: target.name.clone(),
                         executable: executable_wo_out_dir(&c.executable, target, files, out_dir),
@@ -51,13 +55,19 @@ impl RazelJson {
                             .iter()
                             .map(|x| maybe_strip_prefix(&files[*x].path, out_dir))
                             .collect(),
+                        // stdout/stderr files are not listed in outputs, like in the APIs
                         outputs: target
                             .outputs
                             .iter()
-                            .map(|x| strip_prefix(&files[*x].path, out_dir))
-                            .collect(),
-                        stdout: c.stdout_file.as_ref().map(|x| x.to_str().unwrap().into()),
-                        stderr: c.stderr_file.as_ref().map(|x| x.to_str().unwrap().into()),
+                            .map(|x| &files[*x].path)
+                            .filter(|x| {
+                                Some(*x) != c.stdout_file.as_ref()
+                                    && Some(*x) != c.stderr_file.as_ref()
+                            })
+                            .map(|x| output(x))
+                            .collect::<Result<_>>()?,
+                        stdout: c.stdout_file.as_deref().map(output).transpose()?,
+                        stderr: c.stderr_file.as_deref().map(output).transpose()?,
                         deps: target
                             .deps
                             .iter()
@@ -85,11 +95,14 @@ impl RazelJson {
     }
 }
 
-fn strip_prefix(path: &Path, prefix: &Path) -> String {
-    path.strip_prefix(prefix)
-        .unwrap()
-        .to_string_lossy()
-        .to_string()
+/// Returns the path of an output file without the out_dir prefix.
+///
+/// Outputs outside the directory of the razel.jsonl file can't be written.
+fn output_path(path: &Path, out_dir: &Path) -> Result<String> {
+    let path = path.strip_prefix(out_dir).map_err(|_| {
+        anyhow!("output file must be within the directory of the razel.jsonl file: {path:?}")
+    })?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 fn maybe_strip_prefix(path: &Path, prefix: &Path) -> String {

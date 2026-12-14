@@ -29,19 +29,19 @@ enum CliCommands {
     /// Execute a single task
     #[clap(subcommand)]
     Task(Task),
-    /// Execute commands from a razel.jsonl or batch file
+    /// Execute commands from a razel.jsonl file
     #[clap(visible_alias = "build", visible_alias = "test")]
     Exec(Exec),
-    /// List commands from a razel.jsonl or batch file
+    /// List commands from a razel.jsonl file
     #[clap(visible_alias = "ls", visible_alias = "show-only")]
     ListCommands {
-        /// File with commands to list
+        /// razel.jsonl file with commands to list
         #[clap(short, long, default_value = "razel.jsonl")]
         file: String,
         #[clap(flatten)]
         filter_args: FilterArgs,
     },
-    /// Import commands from files and create razel.jsonl
+    /// Import commands from batch files and create a razel.jsonl file
     Import {
         /// razel.jsonl file to create
         #[clap(short, long, default_value = "razel.jsonl")]
@@ -49,7 +49,7 @@ enum CliCommands {
         /// File with rules for parsing batch files, one per line, e.g. "cp <in> <out>"
         #[clap(short, long)]
         rules_file: Vec<PathBuf>,
-        /// Input files to parse commands from
+        /// Batch files to parse commands from
         #[clap(required = true)]
         files: Vec<String>,
     },
@@ -80,7 +80,7 @@ pub struct CommandArgs {
 
 #[derive(Args, Debug)]
 struct Exec {
-    /// File with commands to execute
+    /// razel.jsonl file with commands to execute
     #[clap(short, long, default_value = "razel.jsonl")]
     file: String,
     #[clap(flatten)]
@@ -260,12 +260,12 @@ async fn apply_cli(cli: Cli, args: Vec<String>, razel: &mut Razel) -> Result<Opt
             if let Some(x) = &exec.run_args.http_remote_exec {
                 razel.set_http_remote_exec_config(x);
             }
-            apply_file(razel, &exec.file, &Rules::new())?;
+            read_jsonl_file(razel, &exec.file)?;
             apply_filter(razel, &exec.filter_args)?;
             Some(exec.run_args)
         }
         CliCommands::ListCommands { file, filter_args } => {
-            apply_file(razel, &file, &Rules::new())?;
+            read_jsonl_file(razel, &file)?;
             apply_filter(razel, &filter_args)?;
             Some(RunArgs {
                 no_execution: true,
@@ -321,12 +321,14 @@ fn task_args(args: Vec<String>) -> Vec<String> {
     args.into_iter().skip(1).collect()
 }
 
-/// Reads a razel.jsonl or batch file, `rules` are used for batch files.
-fn apply_file(razel: &mut Razel, file: &String, rules: &Rules) -> Result<()> {
-    match Path::new(file).extension().and_then(OsStr::to_str) {
-        Some("jsonl") => RazelJson::read(file, razel),
-        _ => parse_batch_file(razel, file, rules),
+fn read_jsonl_file(razel: &mut Razel, file: &String) -> Result<()> {
+    if Path::new(file).extension().and_then(OsStr::to_str) != Some("jsonl") {
+        bail!(
+            "Expected a razel.jsonl file: {file}\n\
+            Batch files need to be imported first: razel import -o razel.jsonl {file}"
+        );
     }
+    RazelJson::read(file, razel)
 }
 
 fn apply_filter(razel: &mut Razel, filter: &FilterArgs) -> Result<()> {
@@ -341,6 +343,7 @@ fn apply_filter(razel: &mut Razel, filter: &FilterArgs) -> Result<()> {
     Ok(())
 }
 
+/// Paths in the created razel.jsonl file are relative to its directory.
 fn import(
     razel: &mut Razel,
     output: &Path,
@@ -351,8 +354,16 @@ fn import(
     for rules_file in rules_files {
         rules.read(rules_file)?;
     }
+    razel
+        .targets_builder
+        .as_mut()
+        .unwrap()
+        .set_base_dir(output.parent().unwrap());
     for file in files {
-        apply_file(razel, &file, &rules)?;
+        if Path::new(&file).extension().and_then(OsStr::to_str) == Some("jsonl") {
+            bail!("Expected a batch file, razel.jsonl files can't be imported: {file}");
+        }
+        parse_batch_file(razel, &file, &rules)?;
     }
     razel
         .targets_builder
@@ -398,7 +409,7 @@ mod tests {
         }
         let file = dir.join_and_write_file("batch.sh", "razel task write-file out.txt a");
         let mut razel = Razel::new();
-        apply_file(
+        parse_batch_file(
             &mut razel,
             &file.to_str().unwrap().to_string(),
             &Rules::new(),
@@ -410,12 +421,7 @@ mod tests {
             r#"{"name":"a","task":"write-file","args":["out.txt","a"]}"#,
         );
         let mut razel = Razel::new();
-        apply_file(
-            &mut razel,
-            &file.to_str().unwrap().to_string(),
-            &Rules::new(),
-        )
-        .unwrap();
+        read_jsonl_file(&mut razel, &file.to_str().unwrap().to_string()).unwrap();
         assert_eq!(args_with_executable(&razel), expected);
     }
 
@@ -439,6 +445,121 @@ mod tests {
             .collect()
     }
 
+    /// Paths in the imported razel.jsonl are relative to its directory, not to the current one.
+    #[test]
+    fn import_into_other_dir() {
+        let dir = new_tmp_dir!();
+        let rules_file = dir.join_and_write_file("rules.txt", "tool -o <out> <in>\n");
+        let batch_file = dir.join_and_write_file(
+            "sub/batch.sh",
+            "tool -o out.txt in.txt\ncp out.txt copy.txt\n",
+        );
+        let batch_file = batch_file.to_str().unwrap().to_string();
+        let output = dir.join("razel.jsonl");
+        let mut razel = Razel::new();
+        import(
+            &mut razel,
+            &output,
+            std::slice::from_ref(&rules_file),
+            vec![batch_file.clone()],
+        )
+        .unwrap();
+        let files = files_of(&razel);
+        assert_eq!(files[0].1, [Path::new("sub").join("in.txt")]);
+        let mut imported = Razel::new();
+        read_jsonl_file(&mut imported, &output.to_str().unwrap().to_string()).unwrap();
+        let mut rules = Rules::new();
+        rules.read(&rules_file).unwrap();
+        let mut parsed = Razel::new();
+        parse_batch_file(&mut parsed, &batch_file, &rules).unwrap();
+        let files = files_of(&parsed);
+        assert_eq!(files[0].1, [dir.join("sub").join("in.txt")]);
+        assert_eq!(files[0].2.len(), 1);
+        assert_eq!(files_of(&imported), files);
+    }
+
+    /// Batch files in different directories, using outputs of each other.
+    ///
+    /// Paths are resolved relative to each batch file, `# razel:rule` comments apply to their file only.
+    #[test]
+    fn import_batch_files_from_sub_dirs() {
+        let dir = new_tmp_dir!();
+        let a = dir.join_and_write_file(
+            "a/batch.sh",
+            "# razel:rule tool <in> <out>\ntool in.txt x.txt\n",
+        );
+        let b = dir.join_and_write_file("b/batch.sh", "cp ../a/x.txt y.txt\ntool y.txt z.txt\n");
+        let [a, b] = [a, b].map(|x| x.to_str().unwrap().to_string());
+        let output = dir.join("razel.jsonl");
+        let mut razel = Razel::new();
+        import(&mut razel, &output, &[], vec![a.clone(), b.clone()]).unwrap();
+        let builder = razel.targets_builder.as_ref().unwrap();
+        let files = files_of(&razel);
+        let out = |x: &str| builder.out_dir.join(x);
+        assert_eq!(files[0].1, [Path::new("a").join("in.txt")]);
+        assert_eq!(files[0].2, [out("a/x.txt")]);
+        assert_eq!(files[1].1, [out("a/x.txt")]);
+        assert_eq!(files[1].2, [out("b/y.txt")]);
+        // without the rule of a/batch.sh, no files are parsed
+        assert_eq!(files[2].1, Vec::<PathBuf>::new());
+        assert_eq!(files[2].2, Vec::<PathBuf>::new());
+        // the output of a/batch.sh is the same file as the input of b/batch.sh
+        assert_eq!(builder.targets[1].inputs, builder.targets[0].outputs);
+        // the razel.jsonl file reproduces the targets of the batch files
+        let mut imported = Razel::new();
+        read_jsonl_file(&mut imported, &output.to_str().unwrap().to_string()).unwrap();
+        let mut parsed = Razel::new();
+        for file in [&a, &b] {
+            parse_batch_file(&mut parsed, file, &Rules::new()).unwrap();
+        }
+        assert_eq!(files_of(&imported), files_of(&parsed));
+    }
+
+    /// Outputs can't be written with `..` to a razel.jsonl file, they would escape razel-out.
+    #[test]
+    fn import_outputs_outside_dir_of_razel_jsonl() {
+        let dir = new_tmp_dir!();
+        let batch_file = dir.join_and_write_file("sub/batch.sh", "cp in.txt out.txt\n");
+        let output = dir.join_and_create_parent("other/razel.jsonl");
+        let mut razel = Razel::new();
+        let err = import(
+            &mut razel,
+            &output,
+            &[],
+            vec![batch_file.to_str().unwrap().into()],
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("within the directory"),
+            "{err:#}"
+        );
+    }
+
+    /// Executables in the workspace are found if the paths contain `..`, e.g. `-o ../proj/razel.jsonl`
+    #[test]
+    fn import_with_parent_dir_in_paths() {
+        let dir = new_tmp_dir!();
+        dir.join_and_write_file("proj/bin/cp.wasm", "");
+        dir.join_and_write_file(
+            "proj/batch.sh",
+            "razel command -- bin/cp.wasm a.txt b.txt\n",
+        );
+        let batch_file = dir.join("proj/../proj/batch.sh");
+        let output = dir.join("proj/../proj/razel.jsonl");
+        let mut razel = Razel::new();
+        import(
+            &mut razel,
+            &output,
+            &[],
+            vec![batch_file.to_str().unwrap().into()],
+        )
+        .unwrap();
+        let args = args_with_executable(&razel);
+        assert_eq!(Path::new(&args[3]), Path::new("bin/cp.wasm"));
+        let files = files_of(&razel);
+        assert_eq!(files[0].1, [PathBuf::from("a.txt")]);
+    }
+
     #[test]
     fn import_rules_file_is_extended_by_batch_file_rules() {
         let dir = new_tmp_dir!();
@@ -455,7 +576,86 @@ mod tests {
         )
         .unwrap();
         let files = files_of(&razel);
-        assert_eq!(files[0].1, [dir.join("x")]);
-        assert_eq!(files[1].1, [dir.join("w")]);
+        assert_eq!(files[0].1, [PathBuf::from("x")]);
+        assert_eq!(files[1].1, [PathBuf::from("w")]);
+    }
+
+    /// Redirected stdout/stderr files are the same files as the outputs in the razel.jsonl file.
+    #[test]
+    fn import_redirects_into_other_dir() {
+        let dir = new_tmp_dir!();
+        let batch_file = dir.join_and_write_file("sub/batch.sh", "tool > out.txt 2> err.txt\n");
+        let batch_file = batch_file.to_str().unwrap().to_string();
+        let output = dir.join("razel.jsonl");
+        let mut razel = Razel::new();
+        import(&mut razel, &output, &[], vec![batch_file.clone()]).unwrap();
+        let jsonl = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            jsonl.contains(r#""outputs":[],"stdout":"sub/out.txt","stderr":"sub/err.txt""#),
+            "{jsonl}"
+        );
+        let mut imported = Razel::new();
+        read_jsonl_file(&mut imported, &output.to_str().unwrap().to_string()).unwrap();
+        let mut parsed = Razel::new();
+        parse_batch_file(&mut parsed, &batch_file, &Rules::new()).unwrap();
+        assert_eq!(files_of(&imported), files_of(&parsed));
+        assert_eq!(files_of(&imported)[0].2.len(), 2);
+    }
+
+    /// Executables in the workspace of the batch file, but outside the directory of the
+    /// razel.jsonl file, are kept absolute like inputs.
+    #[test]
+    fn import_executable_outside_dir_of_razel_jsonl() {
+        let dir = new_tmp_dir!();
+        let batch_file = dir.join_and_write_file(
+            "batch.sh",
+            "razel command -i in.txt -o sub/out.txt -- bin/tool.wasm in.txt sub/out.txt\n",
+        );
+        let output = dir.join_and_create_parent("sub/razel.jsonl");
+        let mut razel = Razel::new();
+        import(
+            &mut razel,
+            &output,
+            &[],
+            vec![batch_file.to_str().unwrap().into()],
+        )
+        .unwrap();
+        let builder = razel.targets_builder.as_ref().unwrap();
+        let executable = &builder.files[builder.targets[0].executables[0]];
+        assert_eq!(
+            executable.path,
+            builder.current_dir.join(dir.join("bin").join("tool.wasm"))
+        );
+        assert_eq!(
+            executable.executable,
+            Some(crate::types::ExecutableType::ExecutableOutsideWorkspace)
+        );
+    }
+
+    #[test]
+    fn import_rejects_razel_jsonl() {
+        let dir = new_tmp_dir!();
+        let file = dir.join_and_write_file(
+            "a.jsonl",
+            r#"{"name":"a","task":"write-file","args":["out.txt","a"]}"#,
+        );
+        let mut razel = Razel::new();
+        let err = import(
+            &mut razel,
+            &dir.join("razel.jsonl"),
+            &[],
+            vec![file.to_str().unwrap().into()],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("can't be imported"), "{err}");
+    }
+
+    #[test]
+    fn exec_rejects_batch_file() {
+        let dir = new_tmp_dir!();
+        let file = dir.join_and_write_file("batch.sh", "cp a b\n");
+        let mut razel = Razel::new();
+        let err = read_jsonl_file(&mut razel, &file.to_str().unwrap().to_string()).unwrap_err();
+        assert!(err.to_string().contains("razel import"), "{err}");
     }
 }

@@ -56,15 +56,17 @@ pip install --upgrade razel
 python examples/python.py -v
 ```
 
-### Batch file (experimental)
+### Batch file
 
-In addition to `razel.jsonl`, Razel can directly execute a batch file containing commands.
-Input and output files need to be specified, which is WIP.
+A batch file containing commands can be converted to `razel.jsonl` and then executed.
+Input and output files of commands are parsed using rules: built-in ones, rules from `--rules-file`
+(one per line, e.g. `tool -o <out> <in>...`) and `# razel:rule <rule>` comments in the batch file.
 
-Execute the example [examples/batch.sh](examples/batch.sh) with Razel:
+Import the example [examples/batch.sh](examples/batch.sh) and execute it with Razel:
 
 ```bash
-razel exec -f examples/batch.sh
+razel import -o examples/batch.sh.jsonl examples/batch.sh
+razel exec -f examples/batch.sh.jsonl
 ```
 
 ### Running in Docker/Podman container
