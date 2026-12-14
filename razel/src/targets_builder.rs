@@ -7,7 +7,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use itertools::{Itertools, chain};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -322,45 +321,20 @@ impl TargetsBuilder {
         // file_by_path so it neither hijacks nor is hijacked by a workspace binary of the same name.
         // Path references are deduped by the file_by_path lookup at the end of this function.
         // WASI modules are never looked up on PATH, a bare name is a file in the workspace.
-        let (executable_type, abs_path) = if file_name == arg && !arg.ends_with(".wasm") {
+        let (executable_type, path) = if file_name == arg && !arg.ends_with(".wasm") {
             if arg == "razel" || arg == "razel.exe" {
                 (ExecutableType::RazelExecutable, path.to_path_buf())
             } else {
                 return self.push_system_executable(arg);
             }
-        } else if path.iter().contains(&OsStr::new("..")) {
-            let canonicalized = path
-                .canonicalize()
-                .with_context(|| format!("canonicalize {arg:?}"))?;
-            if canonicalized.starts_with(&self.workspace_dir) {
-                (ExecutableType::ExecutableInWorkspace, canonicalized)
-            } else {
-                (ExecutableType::ExecutableOutsideWorkspace, canonicalized)
-            }
-        } else if path.is_relative() {
-            (
-                ExecutableType::ExecutableInWorkspace,
-                self.workspace_dir.join(path),
-            )
-        } else if path.starts_with(&self.workspace_dir) {
-            (ExecutableType::ExecutableInWorkspace, path.into())
         } else {
-            (ExecutableType::ExecutableOutsideWorkspace, path.into())
-        };
-        let (executable_type, path) = match executable_type {
-            ExecutableType::ExecutableInWorkspace | ExecutableType::WasiModule => {
-                match abs_path.strip_prefix(&self.base_dir) {
-                    Ok(x) => (executable_type, x.into()),
-                    // e.g. when importing into a sub dir: kept absolute like other files
-                    Err(_) => (
-                        ExecutableType::ExecutableOutsideWorkspace,
-                        normalize_path(&abs_path),
-                    ),
-                }
+            // Normalized like other files, not canonicalized: the executable might be created by
+            // another target and symlinks are kept. Paths outside of base_dir are kept absolute.
+            let abs_path = normalize_path(&self.workspace_dir.join(path));
+            match abs_path.strip_prefix(&self.base_dir) {
+                Ok(x) => (ExecutableType::ExecutableInWorkspace, x.into()),
+                Err(_) => (ExecutableType::ExecutableOutsideWorkspace, abs_path),
             }
-            ExecutableType::ExecutableOutsideWorkspace
-            | ExecutableType::SystemExecutable
-            | ExecutableType::RazelExecutable => (executable_type, abs_path),
         };
         if let Some(id) = self.file_by_path.get(&path) {
             return Ok(*id);

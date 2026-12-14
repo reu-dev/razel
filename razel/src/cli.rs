@@ -638,6 +638,32 @@ mod tests {
         );
     }
 
+    /// Executables with `..` are relative to the batch file, not to the current dir.
+    #[test]
+    fn import_executable_with_parent_dir_from_sub_dir() {
+        let dir = new_tmp_dir!();
+        let batch_file = dir.join_and_write_file(
+            "sub/batch.sh",
+            "razel command -i a.txt -o b.txt -- ../bin/tool.wasm a.txt b.txt\n",
+        );
+        let output = dir.join("razel.jsonl");
+        let mut razel = Razel::new();
+        import(
+            &mut razel,
+            &output,
+            &[],
+            vec![batch_file.to_str().unwrap().into()],
+        )
+        .unwrap();
+        let builder = razel.targets_builder.as_ref().unwrap();
+        let executable = &builder.files[builder.targets[0].executables[0]];
+        assert_eq!(executable.path, Path::new("bin").join("tool.wasm"));
+        assert_eq!(
+            executable.executable,
+            Some(crate::types::ExecutableType::ExecutableInWorkspace)
+        );
+    }
+
     #[test]
     fn import_rejects_razel_jsonl() {
         let dir = new_tmp_dir!();

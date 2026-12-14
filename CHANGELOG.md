@@ -18,6 +18,7 @@
 - `razel import`: paths in the created `razel.jsonl` are relative to its directory instead of the current one
 - `razel import`: stdout/stderr files are not listed in outputs of the created `razel.jsonl`, like in the APIs
 - `razel import`: paths and default command names in the created `razel.jsonl` use `/` as separator also on Windows, to be usable on all platforms
+- executables with `..` in their path are resolved relative to the batch/`razel.jsonl` file instead of the current directory
 
 ## [v0.5.7](https://github.com/reu-dev/razel/releases/tag/v0.5.7) - 2026-04-17
 
