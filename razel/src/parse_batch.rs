@@ -1,7 +1,7 @@
 use crate::cli::{CommandArgs, parse_cli_within_file};
 use crate::types::RazelJsonCommand;
 use crate::types::RazelJsonHandler;
-use crate::{ParseCommandResult, Razel, Rules, config};
+use crate::{ParseCommandResult, Razel, Rules, config, to_slash};
 use anyhow::{Context, Result, bail};
 use itertools::Itertools;
 use std::borrow::Cow;
@@ -48,6 +48,8 @@ pub fn parse_batch_file(razel: &mut Razel, file_name: &String, rules: &Rules) ->
     let file_buffered = BufReader::new(file);
     let mut len: usize = 0;
     let mut next_name = None;
+    // `/` as separator, for names in razel.jsonl files to be the same on all platforms
+    let default_name_prefix = to_slash(Path::new(file_name));
     for (line_number, line) in file_buffered.lines().enumerate() {
         if let Ok(line) = line {
             let line_trimmed = line.trim();
@@ -64,7 +66,7 @@ pub fn parse_batch_file(razel: &mut Razel, file_name: &String, rules: &Rules) ->
             }
             let name = next_name
                 .take()
-                .unwrap_or_else(|| format!("{}:{}", file_name, line_number + 1));
+                .unwrap_or_else(|| format!("{default_name_prefix}:{}", line_number + 1));
             shlex::split(line_trimmed)
                 .context("Invalid quoting")
                 .and_then(|command_line| {

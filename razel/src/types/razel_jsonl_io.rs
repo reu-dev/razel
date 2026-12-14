@@ -1,7 +1,7 @@
-use crate::replace_path_in_args;
 use crate::types::{
     File, RazelJson, RazelJsonCommand, RazelJsonTask, Target, TargetId, TargetKind,
 };
+use crate::{replace_path_in_args, to_slash};
 use anyhow::{Context, Result, anyhow};
 use itertools::chain;
 use std::fs;
@@ -102,14 +102,11 @@ fn output_path(path: &Path, out_dir: &Path) -> Result<String> {
     let path = path.strip_prefix(out_dir).map_err(|_| {
         anyhow!("output file must be within the directory of the razel.jsonl file: {path:?}")
     })?;
-    Ok(path.to_string_lossy().to_string())
+    Ok(to_slash(path))
 }
 
 fn maybe_strip_prefix(path: &Path, prefix: &Path) -> String {
-    path.strip_prefix(prefix)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .to_string()
+    to_slash(path.strip_prefix(prefix).unwrap_or(path))
 }
 
 /// Reverts the out_dir prefix of an executable created by another target.
@@ -123,23 +120,23 @@ fn executable_wo_out_dir(
 ) -> String {
     // with an empty out_dir, strip_prefix() would always succeed, e.g. `diff` would become `./diff`
     if out_dir.as_os_str().is_empty() {
-        return executable.into();
+        return to_slash(Path::new(executable));
     }
     let Some(path) = target
         .executables
         .first()
         .and_then(|x| files[*x].path.strip_prefix(out_dir).ok())
     else {
-        return executable.into();
+        return to_slash(Path::new(executable));
     };
     if path.components().count() == 1 {
-        format!("./{}", path.to_str().unwrap())
+        format!("./{}", to_slash(path))
     } else {
-        path.to_str().unwrap().into()
+        to_slash(path)
     }
 }
 
-/// Reverts the out_dir prefix of file paths in args.
+/// Reverts the out_dir prefix of file paths in args and uses `/` as separator.
 fn args_wo_out_dir(
     args: &[String],
     target: &Target,
@@ -148,13 +145,8 @@ fn args_wo_out_dir(
 ) -> Vec<String> {
     let mut args = args.to_vec();
     for file in chain!(&target.inputs, &target.outputs).map(|x| &files[*x]) {
-        if let Ok(path) = file.path.strip_prefix(out_dir) {
-            replace_path_in_args(
-                &mut args,
-                file.path.to_str().unwrap(),
-                path.to_str().unwrap(),
-            );
-        }
+        let path = file.path.strip_prefix(out_dir).unwrap_or(&file.path);
+        replace_path_in_args(&mut args, file.path.to_str().unwrap(), &to_slash(path));
     }
     args
 }
