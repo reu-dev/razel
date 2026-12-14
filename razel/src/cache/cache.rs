@@ -250,7 +250,6 @@ impl Cache {
             .collect_vec()
     }
 
-    // TODO integrate in other functions?
     pub async fn link_output_files_into_out_dir(&self, files: &[File]) -> Result<()> {
         self.local_cache
             .link_output_files_into_out_dir(files, &self.out_dir)
