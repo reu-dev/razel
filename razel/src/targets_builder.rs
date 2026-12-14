@@ -16,15 +16,18 @@ use tracing::debug;
 mod filter;
 
 pub struct TargetsBuilder {
-    /// current working directory, used to make paths relative
+    /// current working directory
     pub current_dir: PathBuf,
+    /// absolute directory to make paths of files relative to: current_dir,
+    /// or the directory of the razel.jsonl file to write when importing
+    pub base_dir: PathBuf,
     /// absolute directory to resolve relative paths of files
     pub workspace_dir: PathBuf,
-    /// directory of output files - relative to current_dir
+    /// directory of output files - relative to base_dir
     pub out_dir: PathBuf,
     pub targets: Vec<Target>,
     pub files: Vec<File>,
-    /// maps paths relative to current_dir (without out_dir prefix) to FileId
+    /// maps paths relative to base_dir (without out_dir prefix) to FileId
     pub file_by_path: HashMap<PathBuf, FileId>,
     /// files pushed as output, also before their target is pushed, unlike `creator_for_file`
     output_files: HashSet<FileId>,
@@ -42,9 +45,11 @@ impl Default for TargetsBuilder {
 impl TargetsBuilder {
     pub fn new() -> Self {
         let current_dir = env::current_dir().unwrap();
+        let base_dir = current_dir.clone();
         let workspace_dir = current_dir.clone();
         Self {
             current_dir,
+            base_dir,
             workspace_dir,
             out_dir: PathBuf::from(config::OUT_DIR),
             targets: vec![],
@@ -55,6 +60,15 @@ impl TargetsBuilder {
             target_by_name: Default::default(),
             system_executable_by_name: Default::default(),
         }
+    }
+
+    /// Makes paths of files relative to `dir` instead of current_dir.
+    ///
+    /// Used for importing, to write a razel.jsonl file into `dir`.
+    /// Must be called before pushing targets.
+    pub fn set_base_dir(&mut self, dir: &Path) {
+        assert!(self.files.is_empty());
+        self.base_dir = normalize_path(&self.current_dir.join(dir));
     }
 
     pub fn read_jsonl_file(&mut self, path: &Path) -> Result<()> {
@@ -333,14 +347,20 @@ impl TargetsBuilder {
         } else {
             (ExecutableType::ExecutableOutsideWorkspace, path.into())
         };
-        let path = match executable_type {
-            ExecutableType::ExecutableInWorkspace | ExecutableType::WasiModule => abs_path
-                .strip_prefix(&self.current_dir)
-                .map_err(|_| anyhow!("executable should be in workspace: {abs_path:?}"))?
-                .into(),
+        let (executable_type, path) = match executable_type {
+            ExecutableType::ExecutableInWorkspace | ExecutableType::WasiModule => {
+                match abs_path.strip_prefix(&self.base_dir) {
+                    Ok(x) => (executable_type, x.into()),
+                    // e.g. when importing into a sub dir: kept absolute like other files
+                    Err(_) => (
+                        ExecutableType::ExecutableOutsideWorkspace,
+                        normalize_path(&abs_path),
+                    ),
+                }
+            }
             ExecutableType::ExecutableOutsideWorkspace
             | ExecutableType::SystemExecutable
-            | ExecutableType::RazelExecutable => abs_path,
+            | ExecutableType::RazelExecutable => (executable_type, abs_path),
         };
         if let Some(id) = self.file_by_path.get(&path) {
             return Ok(*id);
@@ -448,11 +468,11 @@ impl TargetsBuilder {
         id
     }
 
-    /// Maps a path relative to workspace dir to a normalized path relative to cwd.
-    /// Paths outside of cwd are kept absolute.
+    /// Maps a path relative to workspace dir to a normalized path relative to base_dir.
+    /// Paths outside of base_dir are kept absolute.
     fn rel_path(&self, arg: &str) -> PathBuf {
         let abs_path = normalize_path(&self.workspace_dir.join(arg));
-        match abs_path.strip_prefix(&self.current_dir) {
+        match abs_path.strip_prefix(&self.base_dir) {
             Ok(x) => x.into(),
             Err(_) => abs_path,
         }
@@ -461,14 +481,10 @@ impl TargetsBuilder {
 
 impl RazelJsonHandler for TargetsBuilder {
     /// Set the directory to resolve relative paths of input/output files
+    ///
+    /// Normalized to strip base_dir from paths of executables, which are not normalized.
     fn set_workspace_dir(&mut self, dir: &Path) {
-        if dir == Path::new("") || dir == Path::new(".") {
-            self.workspace_dir = self.current_dir.clone();
-        } else if dir.is_relative() {
-            self.workspace_dir = self.current_dir.join(dir);
-        } else {
-            self.workspace_dir = dir.into();
-        }
+        self.workspace_dir = normalize_path(&self.current_dir.join(dir));
     }
 
     fn push_json(&mut self, json: RazelJson) -> Result<TargetId> {
@@ -599,6 +615,19 @@ mod tests {
             paths,
             ["file", "file2", "stdout"].map(|x| b.out_dir.join(x))
         );
+    }
+
+    /// razel.jsonl files written by older razel versions list stdout/stderr also in outputs
+    #[test]
+    fn stdout_stderr_also_in_outputs() {
+        let mut b = TargetsBuilder::new();
+        let mut c = command("a", "diff");
+        c.outputs = vec!["file".into(), "stdout".into(), "stderr".into()];
+        c.stdout = Some("stdout".into());
+        c.stderr = Some("stderr".into());
+        let a = b.push_json_command(c).unwrap();
+        // deduped by push_target()
+        assert_eq!(b.targets[a].outputs.len(), 3);
     }
 
     /// Single target: output paths are kept as given, also with out_dir prefix

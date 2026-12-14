@@ -387,6 +387,7 @@ impl Razel {
         assert!(self.dep_graph.targets.is_empty());
         let mut builder = self.targets_builder.take().unwrap();
         assert_eq!(builder.current_dir, self.current_dir);
+        assert_eq!(builder.base_dir, self.current_dir);
         assert_eq!(builder.out_dir, self.out_dir);
         self.file_by_path = std::mem::take(&mut builder.file_by_path);
         self.dep_graph = DependencyGraph::from_builder(builder);

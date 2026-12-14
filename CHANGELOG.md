@@ -10,6 +10,13 @@
 
 - **breaking**: `razel command` and `razel task` write outputs to the paths as given instead of `razel-out/<path>`;
   paths with `razel-out/` prefix are kept as is
+- **breaking**: `razel exec` and `razel list-commands` only accept `razel.jsonl` files,
+  batch files need to be converted with `razel import` first
+
+### Fixed
+
+- `razel import`: paths in the created `razel.jsonl` are relative to its directory instead of the current one
+- `razel import`: stdout/stderr files are not listed in outputs of the created `razel.jsonl`, like in the APIs
 
 ## [v0.5.7](https://github.com/reu-dev/razel/releases/tag/v0.5.7) - 2026-04-17
 

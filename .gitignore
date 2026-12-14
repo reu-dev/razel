@@ -11,3 +11,6 @@ __pycache__/
 razel-out/
 
 .env.local
+
+# created by: razel import -o examples/batch.sh.jsonl examples/batch.sh
+examples/batch.sh.jsonl

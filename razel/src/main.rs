@@ -369,9 +369,29 @@ mod main {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     #[serial]
-    async fn exec_batch_sh() {
+    async fn exec_imported_batch_sh() {
+        // next to batch.sh, the outputs need to be within the directory of the razel.jsonl file
+        let jsonl = "examples/batch.sh.jsonl";
+        let cargo_workspace_dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        {
+            let _change_dir = ChangeDir::new(&cargo_workspace_dir);
+            let args = [
+                config::EXECUTABLE,
+                "import",
+                "-o",
+                jsonl,
+                "examples/batch.sh",
+            ];
+            let run_args = parse_cli(args.map(Into::into).to_vec(), &mut Razel::new())
+                .await
+                .unwrap();
+            assert!(run_args.is_none());
+        }
         test_main(
-            vec![config::EXECUTABLE, "exec", "-f", "examples/batch.sh"],
+            vec![config::EXECUTABLE, "exec", "-f", jsonl],
             SchedulerExecStats {
                 succeeded: 9,
                 ..Default::default()
@@ -380,6 +400,18 @@ mod main {
             None,
         )
         .await;
+        std::fs::remove_file(cargo_workspace_dir.join(jsonl)).unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn exec_rejects_batch_sh() {
+        let args = [config::EXECUTABLE, "exec", "-f", "examples/batch.sh"];
+        let err = parse_cli(args.map(Into::into).to_vec(), &mut Razel::new())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("razel import"), "{err}");
     }
 
     const RAZEL_JSONL_EXP_SUCCEEDED: usize = 12;
