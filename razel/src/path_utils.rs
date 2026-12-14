@@ -47,6 +47,25 @@ pub fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
     Some(ret)
 }
 
+/// Returns the path as string with `/` as separator, to write razel.jsonl files usable on all platforms.
+pub fn to_slash(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        backslashes_to_slashes(&path)
+    } else {
+        path.into_owned()
+    }
+}
+
+/// Replaces `\` with `/`, except in verbatim paths (`\\?\`), in which `/` is no separator.
+fn backslashes_to_slashes(path: &str) -> String {
+    if path.starts_with(r"\\?\") {
+        path.into()
+    } else {
+        path.replace('\\', "/")
+    }
+}
+
 /// Replaces `path` with `new_path` in all args, where it is the full arg or delimited by `=`, `,`, `;`, `:` or `"`.
 pub fn replace_path_in_args(args: &mut [String], path: &str, new_path: &str) {
     for arg in args.iter_mut() {
@@ -117,6 +136,22 @@ mod tests {
             test_normalize_path("/home/user", "/home/user");
             test_normalize_path("/home/user/../file", "/home/file");
         }
+    }
+
+    #[test]
+    fn backslashes_to_slashes() {
+        let f = super::backslashes_to_slashes;
+        assert_eq!(f("a/b"), "a/b");
+        assert_eq!(f(r"razel-out\a\b.txt"), "razel-out/a/b.txt");
+        assert_eq!(f(r"C:\Users\user"), "C:/Users/user");
+        assert_eq!(f(r"\\server\share\a"), "//server/share/a");
+        assert_eq!(f(r"\\?\C:\Users\user"), r"\\?\C:\Users\user");
+    }
+
+    #[test]
+    fn to_slash() {
+        let p = Path::new("a").join("b").join("c.txt");
+        assert_eq!(super::to_slash(&p), "a/b/c.txt");
     }
 
     #[test]

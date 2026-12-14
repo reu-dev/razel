@@ -493,6 +493,12 @@ mod tests {
         let output = dir.join("razel.jsonl");
         let mut razel = Razel::new();
         import(&mut razel, &output, &[], vec![a.clone(), b.clone()]).unwrap();
+        // paths are written with `/` as separator, to be usable on all platforms
+        let jsonl = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            jsonl.contains("a/x.txt") && !jsonl.contains("\\\\"),
+            "{jsonl}"
+        );
         let builder = razel.targets_builder.as_ref().unwrap();
         let files = files_of(&razel);
         let out = |x: &str| builder.out_dir.join(x);
